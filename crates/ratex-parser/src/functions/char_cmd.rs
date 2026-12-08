@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use crate::error::{ParseError, ParseResult};
+use crate::error::{ParseError, ParseResult, RecoveryKind};
 use crate::functions::{define_function_full, FunctionContext, FunctionSpec};
 use crate::parse_node::ParseNode;
 
@@ -36,13 +36,35 @@ fn handle_at_char(
         }
     }
 
-    let code: u32 = number_str
-        .parse()
-        .map_err(|_| ParseError::msg(format!("\\@char has non-numeric argument {}", number_str)))?;
+    let loc = ctx.token.as_ref().map(|t| t.loc.clone());
+    let code: u32 = match number_str.parse() {
+        Ok(c) => c,
+        Err(_) => {
+            ctx.parser.tolerate(
+                RecoveryKind::MissingArgument,
+                ParseError::msg(format!("\\@char has non-numeric argument {}", number_str)),
+                loc.as_ref(),
+            )?;
+            let raw = if number_str == "invalid" || number_str.is_empty() {
+                "\\char".to_string()
+            } else {
+                format!("\\char{{{}}}", number_str)
+            };
+            return Ok(ctx.parser.error_literal(&raw, loc));
+        }
+    };
 
-    let text = char::from_u32(code)
-        .ok_or_else(|| ParseError::msg(format!("\\@char with invalid code point {}", code)))?
-        .to_string();
+    let Some(ch) = char::from_u32(code) else {
+        ctx.parser.tolerate(
+            RecoveryKind::MissingArgument,
+            ParseError::msg(format!("\\@char with invalid code point {}", code)),
+            loc.as_ref(),
+        )?;
+        return Ok(ctx
+            .parser
+            .error_literal(&format!("\\char{{{}}}", number_str), loc));
+    };
+    let text = ch.to_string();
 
     // Match KaTeX `src/functions/char.ts`: `\@char` always yields `textord`, even when the
     // codepoint is also listed as `\\sum` / op-token in `symbols.js`. `\char"2211` must not

@@ -1,14 +1,15 @@
 use ratex_lexer::token::{SourceLocation, Token};
 use unicode_normalization::UnicodeNormalization;
 
-use crate::error::{ParseDiagnostic, ParseError, ParseOptions, ParseResult, TolerantParseOutput};
+use crate::error::{ParseError, ParseOptions, ParseResult, RecoveryKind, TolerantParseOutput};
 use crate::functions::{self, ArgType, FunctionContext, FUNCTIONS};
 use crate::macro_expander::{MacroExpander, IMPLICIT_COMMANDS};
 use crate::parse_node::{AtomFamily, Mode, ParseNode};
+use crate::recovery::{
+    ends_argument, ends_expression, stops_bare_function_arg, stops_delimiter_arg, Recovery,
+    SyncPolicy,
+};
 use crate::stack_safety::{validate_parse_nodes, DepthBudget, MAX_INPUT_DEPTH};
-
-/// End-of-expression tokens.
-static END_OF_EXPRESSION: &[&str] = &["}", "\\endgroup", "\\end", "\\right", "&"];
 
 /// Maximum supported nesting for input-controlled recursive structures.
 ///
@@ -30,9 +31,6 @@ pub struct Parser<'a> {
     depth_budget: DepthBudget,
     next_token: Option<Token>,
     pub equation_counter: usize,
-    pub options: ParseOptions,
-    pub diagnostics: Vec<ParseDiagnostic>,
-    base_offset: usize,
 }
 
 impl<'a> Parser<'a> {
@@ -42,22 +40,34 @@ impl<'a> Parser<'a> {
 
     pub fn new_with_options(input: &'a str, options: ParseOptions) -> Self {
         let depth_budget = DepthBudget::new(MAX_INPUT_DEPTH);
+        let mut gullet = MacroExpander::new_with_budget(input, Mode::Math, depth_budget.clone());
+        gullet.recovery = Recovery::new(&options, input);
         Self {
             mode: Mode::Math,
-            gullet: MacroExpander::new_with_budget(input, Mode::Math, depth_budget.clone()),
+            gullet,
             leftright_depth: 0,
             depth_budget,
             next_token: None,
             equation_counter: 0,
-            options,
-            diagnostics: Vec::new(),
-            base_offset: 0,
         }
     }
 
     pub(crate) fn with_base_offset(mut self, base_offset: usize) -> Self {
-        self.base_offset = base_offset;
+        self.gullet.recovery.set_base_offset(base_offset);
         self
+    }
+
+    /// Location of the lookahead token, if one has been fetched.
+    pub(crate) fn lookahead_loc(&self) -> Option<&SourceLocation> {
+        self.next_token.as_ref().map(|t| &t.loc)
+    }
+
+    fn sync_lookahead_to_gullet(&mut self) {
+        if self.is_tolerant() {
+            if let Some(tok) = self.next_token.take() {
+                self.gullet.push_token(tok);
+            }
+        }
     }
 
     // ── Token management ────────────────────────────────────────────────
@@ -68,9 +78,10 @@ impl<'a> Parser<'a> {
     }
 
     /// Borrow the lookahead token instead of cloning it.
-    fn fetch_ref(&mut self) -> ParseResult<&Token> {
+    pub(crate) fn fetch_ref(&mut self) -> ParseResult<&Token> {
         if self.next_token.is_none() {
-            self.next_token = Some(self.gullet.expand_next_token()?);
+            let tok = self.gullet.expand_next_token()?;
+            self.next_token = Some(tok);
         }
         Ok(self.next_token.as_ref().unwrap())
     }
@@ -124,15 +135,14 @@ impl<'a> Parser<'a> {
     pub fn parse(&mut self) -> ParseResult<Vec<ParseNode>> {
         self.gullet.begin_group();
 
-        // The root expression itself is not input nesting.  Only recursive
+        // The root expression itself is not input nesting. Only recursive
         // expressions below it consume the structural-depth budget.
-        let result = self.parse_expression_impl(false, None);
+        let result = self.parse_expression_until(None, false, "EOF", |_, tok| tok.is_eof());
 
         match result {
-            Ok(parse) => {
-                let eof_result = self.expect("EOF", true);
+            Ok(mut parse) => {
                 self.gullet.end_group();
-                eof_result?;
+                self.clamp_recovery_depth(&mut parse, MAX_INPUT_DEPTH);
                 validate_parse_nodes(&parse, MAX_INPUT_DEPTH)?;
                 Ok(parse)
             }
@@ -141,6 +151,103 @@ impl<'a> Parser<'a> {
                 Err(e)
             }
         }
+    }
+
+    /// Parse an expression and, in tolerant mode, recover from any stray tokens until
+    /// `is_terminator` matches, consuming the terminator.
+    ///
+    /// In strict mode, any non-terminator token returns the same `Expected '<expected_terminator>',
+    /// got '<tok>'` error as `self.expect(expected_terminator, true)`.
+    fn parse_expression_until(
+        &mut self,
+        break_on_token_text: Option<&str>,
+        enter_depth: bool,
+        expected_terminator: &str,
+        mut is_terminator: impl FnMut(&Self, &Token) -> bool,
+    ) -> ParseResult<Vec<ParseNode>> {
+        let mut body = Vec::new();
+        loop {
+            let mut chunk = if enter_depth {
+                self.parse_expression(false, break_on_token_text)?
+            } else {
+                self.parse_expression_impl(false, break_on_token_text)?
+            };
+            if body.is_empty() {
+                body = chunk;
+            } else {
+                body.append(&mut chunk);
+            }
+
+            let tok = self.fetch()?;
+            if is_terminator(self, &tok) {
+                self.consume();
+                break;
+            }
+
+            let stray = self.consume_stray_token(tok, expected_terminator)?;
+            body.push(stray);
+        }
+        Ok(body)
+    }
+
+    /// Record and consume a stray token as an error literal, or return the strict
+    /// `Expected '<expected_terminator>', got '<tok>'` error.
+    ///
+    /// In tolerant mode, a stray `\right` absorbs its delimiter and a stray `\end` absorbs its
+    /// `{env}` name so the malformed construct renders as one error literal in every context.
+    fn consume_stray_token(
+        &mut self,
+        tok: Token,
+        expected_terminator: &str,
+    ) -> ParseResult<ParseNode> {
+        let kind = stray_kind(&tok.text, self.mode);
+        let loc = tok.loc.clone();
+        let message = if tok.text == expected_terminator {
+            format!("Unexpected token '{}'", tok.text)
+        } else {
+            format!("Expected '{}', got '{}'", expected_terminator, tok.text)
+        };
+        self.tolerate(kind, ParseError::new(message, Some(&tok)), Some(&loc))?;
+
+        self.consume();
+        let mut raw_text = tok.text;
+
+        if raw_text == "\\right" {
+            if !ends_argument(&self.fetch_ref()?.text) {
+                match self.parse_delimiter_group("delimiter") {
+                    Ok(Some(delim_node)) => {
+                        if let Some(delim) = delim_node.symbol_text() {
+                            raw_text.push_str(delim);
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(e) if e.is_hard_resource_limit() => return Err(e),
+                    Err(_) => {}
+                }
+            }
+        } else if raw_text == "\\end" {
+            if self.mode == Mode::Math {
+                self.consume_spaces()?;
+            }
+            if self.fetch_ref()?.text == "{" {
+                match self.parse_argument_group(false, Some(Mode::Text)) {
+                    Ok(Some(ParseNode::OrdGroup {
+                        body: name_body, ..
+                    })) => {
+                        let env_name: String =
+                            name_body.iter().filter_map(|n| n.symbol_text()).collect();
+                        if !env_name.is_empty() {
+                            raw_text = format!("\\end{{{}}}", env_name);
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(e) if e.is_hard_resource_limit() => return Err(e),
+                    Err(_) => {}
+                }
+            }
+        }
+
+        Ok(self.error_literal(&raw_text, Some(loc)))
     }
 
     // ── Expression parsing ──────────────────────────────────────────────
@@ -173,7 +280,7 @@ impl<'a> Parser<'a> {
 
             let lex = self.fetch_ref()?;
 
-            if END_OF_EXPRESSION.contains(&lex.text.as_str()) {
+            if ends_expression(&lex.text) {
                 break;
             }
             if let Some(break_text) = break_on_token_text {
@@ -206,14 +313,33 @@ impl<'a> Parser<'a> {
     }
 
     /// Rewrite infix operators (e.g. \over → \frac).
-    fn handle_infix_nodes(&mut self, body: Vec<ParseNode>) -> ParseResult<Vec<ParseNode>> {
+    fn handle_infix_nodes(&mut self, mut body: Vec<ParseNode>) -> ParseResult<Vec<ParseNode>> {
         let mut over_index: Option<usize> = None;
         let mut func_name: Option<String> = None;
 
-        for (i, node) in body.iter().enumerate() {
-            if let ParseNode::Infix { replace_with, .. } = node {
+        for (i, node) in body.iter_mut().enumerate() {
+            if let ParseNode::Infix {
+                replace_with, loc, ..
+            } = node
+            {
                 if over_index.is_some() {
-                    return Err(ParseError::msg("only one infix operator per group"));
+                    let loc_clone = loc.clone();
+                    self.tolerate(
+                        RecoveryKind::MisplacedModifier,
+                        ParseError::msg("only one infix operator per group"),
+                        loc_clone.as_ref(),
+                    )?;
+                    let raw = match replace_with.as_str() {
+                        "\\frac" => "\\over",
+                        "\\binom" => "\\choose",
+                        "\\\\atopfrac" => "\\atop",
+                        "\\\\bracefrac" => "\\brace",
+                        "\\\\brackfrac" => "\\brack",
+                        "\\\\abovefrac" => "\\above",
+                        other => other,
+                    };
+                    *node = self.error_literal(raw, loc_clone);
+                    continue;
                 }
                 over_index = Some(i);
                 func_name = Some(replace_with.clone());
@@ -348,7 +474,7 @@ impl<'a> Parser<'a> {
 
         loop {
             self.consume_spaces()?;
-            let lex = self.fetch_ref()?;
+            let lex = self.fetch()?;
 
             if lex.text == "\\limits" || lex.text == "\\nolimits" {
                 let is_limits = lex.text == "\\limits";
@@ -375,19 +501,13 @@ impl<'a> Parser<'a> {
                     }
                 }
             } else if lex.text == "^" {
-                if superscript.is_some() {
-                    return Err(ParseError::new("Double superscript", Some(lex)));
-                }
+                self.flush_double_script(false, &lex, &mut base, &mut superscript, &mut subscript)?;
                 superscript = Some(self.handle_sup_subscript("superscript")?);
             } else if lex.text == "_" {
-                if subscript.is_some() {
-                    return Err(ParseError::new("Double subscript", Some(lex)));
-                }
+                self.flush_double_script(true, &lex, &mut base, &mut superscript, &mut subscript)?;
                 subscript = Some(self.handle_sup_subscript("subscript")?);
             } else if lex.text == "'" {
-                if superscript.is_some() {
-                    return Err(ParseError::new("Double superscript", Some(lex)));
-                }
+                self.flush_double_script(false, &lex, &mut base, &mut superscript, &mut subscript)?;
                 let prime = ParseNode::TextOrd {
                     mode: self.mode,
                     text: "\\prime".to_string(),
@@ -414,12 +534,13 @@ impl<'a> Parser<'a> {
                 .next()
                 .and_then(crate::unicode_sup_sub::unicode_sub_sup)
             {
-                if is_sub && subscript.is_some() {
-                    return Err(ParseError::new("Double subscript", Some(lex)));
-                }
-                if !is_sub && superscript.is_some() {
-                    return Err(ParseError::new("Double superscript", Some(lex)));
-                }
+                self.flush_double_script(
+                    is_sub,
+                    &lex,
+                    &mut base,
+                    &mut superscript,
+                    &mut subscript,
+                )?;
                 // Collect consecutive Unicode sup/sub chars of the same kind
                 let mut subsup_tokens = vec![Token::new(mapped, 0, 0)];
                 self.consume();
@@ -468,29 +589,70 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// Handle a duplicate superscript or subscript: fail in strict mode, or flush the current
+    /// `SupSub` into `base` in tolerant mode so the new script attaches to it.
+    fn flush_double_script(
+        &mut self,
+        is_sub: bool,
+        tok: &Token,
+        base: &mut Option<ParseNode>,
+        superscript: &mut Option<ParseNode>,
+        subscript: &mut Option<ParseNode>,
+    ) -> ParseResult<()> {
+        let duplicate = if is_sub {
+            subscript.is_some()
+        } else {
+            superscript.is_some()
+        };
+        if !duplicate {
+            return Ok(());
+        }
+        let msg = if is_sub {
+            "Double subscript"
+        } else {
+            "Double superscript"
+        };
+        self.tolerate(
+            RecoveryKind::InvalidScript,
+            ParseError::new(msg, Some(tok)),
+            Some(&tok.loc),
+        )?;
+        *base = Some(ParseNode::SupSub {
+            mode: self.mode,
+            base: base.take().map(Box::new),
+            sup: superscript.take().map(Box::new),
+            sub: subscript.take().map(Box::new),
+            loc: None,
+        });
+        Ok(())
+    }
+
     /// Handle a subscript or superscript.
     fn handle_sup_subscript(&mut self, name: &str) -> ParseResult<ParseNode> {
         let symbol_token = self.fetch()?;
         self.consume();
         self.consume_spaces()?;
 
-        let group = self.parse_group(name, None)?;
-        match group {
-            Some(g) if g.type_name() != "internal" => Ok(g),
-            Some(_) => {
+        let group = match self.parse_group(name, None)? {
+            Some(g) if g.type_name() == "internal" => {
                 // Skip internal nodes, try again
-                let g2 = self.parse_group(name, None)?;
-                g2.ok_or_else(|| {
+                self.parse_group(name, None)?
+            }
+            other => other,
+        };
+        match group {
+            Some(g) => Ok(g),
+            None => {
+                self.tolerate(
+                    RecoveryKind::InvalidScript,
                     ParseError::new(
                         format!("Expected group after '{}'", symbol_token.text),
                         Some(&symbol_token),
-                    )
-                })
+                    ),
+                    Some(&symbol_token.loc),
+                )?;
+                Ok(self.placeholder_with_reserve(Some(symbol_token.loc), 1))
             }
-            None => Err(ParseError::new(
-                format!("Expected group after '{}'", symbol_token.text),
-                Some(&symbol_token),
-            )),
         }
     }
 
@@ -517,20 +679,46 @@ impl<'a> Parser<'a> {
         self.parse_group_impl(name, break_on_token_text, true)
     }
 
+    fn fallback_delimiter(&mut self, name: &str, token: Token) -> ParseResult<Option<ParseNode>> {
+        self.tolerate(
+            RecoveryKind::MissingArgument,
+            ParseError::new(format!("Expected delimiter as {}", name), Some(&token)),
+            Some(&token.loc),
+        )?;
+        Ok(Some(ParseNode::Atom {
+            mode: self.mode,
+            family: AtomFamily::Open,
+            text: ".".to_string(),
+            loc: Some(token.loc),
+        }))
+    }
+
     fn parse_delimiter_group(&mut self, name: &str) -> ParseResult<Option<ParseNode>> {
         let first_token = self.fetch()?;
         let text = first_token.text.clone();
+
+        if self.is_tolerant() && name != "atom" && ends_expression(&text) {
+            return Ok(None);
+        }
 
         if text == "{" || text == "\\begingroup" {
             return self.parse_structural_group(name, None);
         }
 
+        if self.is_tolerant() && stops_delimiter_arg(&text) {
+            return self.fallback_delimiter(name, first_token);
+        }
+
         let result = self.parse_symbol_inner()?;
         if result.is_none() {
-            return Err(ParseError::new(
-                format!("Expected delimiter as {}", name),
-                Some(&first_token),
-            ));
+            let fallback = self.fallback_delimiter(name, first_token)?;
+            if text.starts_with('\\')
+                && !IMPLICIT_COMMANDS.contains(&text.as_str())
+                && !FUNCTIONS.contains_key(text.as_str())
+            {
+                self.consume();
+            }
+            return Ok(fallback);
         }
 
         Ok(result)
@@ -545,9 +733,16 @@ impl<'a> Parser<'a> {
         let first_token = self.fetch()?;
         let text = first_token.text.clone();
 
+        if self.is_tolerant() && name != "atom" && ends_expression(&text) {
+            return Ok(None);
+        }
+
         if text == "{" || text == "\\begingroup" {
             self.consume();
             let group_end = if text == "{" { "}" } else { "\\endgroup" };
+            if text == "{" && self.gullet.recovery.unbalanced_braces() {
+                self.gullet.close_group_at_sync_point();
+            }
 
             if !depth_already_counted && self.depth_budget.remaining() == 0 {
                 return Err(ParseError::recursion_limit_exceeded());
@@ -555,13 +750,30 @@ impl<'a> Parser<'a> {
 
             self.gullet.begin_group();
             let result: ParseResult<_> = (|| {
-                let expression = if depth_already_counted {
+                let mut expression = if depth_already_counted {
                     self.parse_expression_impl(false, Some(group_end))?
                 } else {
                     self.parse_expression(false, Some(group_end))?
                 };
                 let last_token = self.fetch()?;
-                self.expect(group_end, true)?;
+                if last_token.text == group_end {
+                    self.consume();
+                } else {
+                    self.tolerate(
+                        RecoveryKind::UnclosedBrace,
+                        ParseError::new(
+                            format!("Expected '{}', got '{}'", group_end, last_token.text),
+                            Some(&last_token),
+                        ),
+                        Some(&last_token.loc),
+                    )?;
+                    if expression.is_empty() {
+                        let reserve = usize::from(!depth_already_counted);
+                        expression.push(
+                            self.placeholder_with_reserve(Some(last_token.loc.clone()), reserve),
+                        );
+                    }
+                }
                 Ok((expression, last_token))
             })();
             self.gullet.end_group();
@@ -586,14 +798,50 @@ impl<'a> Parser<'a> {
                 None => self.parse_symbol_inner()?,
             };
 
-            if result.is_none()
-                && text.starts_with('\\')
-                && !IMPLICIT_COMMANDS.contains(&text.as_str())
-            {
-                return Err(ParseError::new(
-                    format!("Undefined control sequence: {}", text),
-                    Some(&first_token),
-                ));
+            if result.is_none() {
+                if text.starts_with('\\')
+                    && !IMPLICIT_COMMANDS.contains(&text.as_str())
+                    && !FUNCTIONS.contains_key(text.as_str())
+                {
+                    let opposite_mode = match self.mode {
+                        Mode::Math => ratex_font::symbols::Mode::Text,
+                        Mode::Text => ratex_font::symbols::Mode::Math,
+                    };
+                    let kind = if text != "\\"
+                        && ratex_font::symbols::get_symbol(&text, opposite_mode).is_some()
+                    {
+                        RecoveryKind::ModeIncompatible
+                    } else {
+                        RecoveryKind::UnknownCommand
+                    };
+                    self.tolerate(
+                        kind,
+                        ParseError::new(
+                            format!("Undefined control sequence: {}", text),
+                            Some(&first_token),
+                        ),
+                        Some(&first_token.loc),
+                    )?;
+                    self.consume();
+                    return Ok(Some(self.error_literal(&text, Some(first_token.loc))));
+                }
+
+                if self.is_tolerant()
+                    && !first_token.is_eof()
+                    && !ends_expression(&text)
+                    && !FUNCTIONS.contains_key(text.as_str())
+                    && !IMPLICIT_COMMANDS.contains(&text.as_str())
+                    && break_on_token_text != Some(text.as_str())
+                    && !is_script_token(&text)
+                {
+                    self.consume();
+                    self.record_diagnostic(
+                        RecoveryKind::FallbackLiteral,
+                        format!("Unexpected token '{}'", text),
+                        Some(&first_token.loc),
+                    );
+                    return Ok(Some(self.error_literal(&text, Some(first_token.loc))));
+                }
             }
 
             Ok(result)
@@ -613,20 +861,48 @@ impl<'a> Parser<'a> {
             None => return Ok(None),
         };
 
+        let peek_text = self.fetch_ref()?.text.clone();
+        if let Some(n) = name {
+            if n != "atom"
+                && !func_data.allowed_in_argument
+                && self.is_tolerant()
+                && stops_bare_function_arg(&peek_text)
+            {
+                return Ok(None);
+            }
+        }
+
         let token = self.fetch()?;
         let func = token.text.clone();
         self.consume();
 
         if let Some(n) = name {
             if n != "atom" && !func_data.allowed_in_argument {
-                return Err(ParseError::new(
-                    format!("Got function '{}' with no arguments as {}", func, n),
-                    Some(&token),
-                ));
+                let kind = if func_data.node_type == "internal" {
+                    RecoveryKind::MisplacedModifier
+                } else {
+                    RecoveryKind::MissingArgument
+                };
+                self.tolerate(
+                    kind,
+                    ParseError::new(
+                        format!("Got function '{}' with no arguments as {}", func, n),
+                        Some(&token),
+                    ),
+                    Some(&token.loc),
+                )?;
+                if func_data.node_type == "internal" {
+                    return Ok(Some(self.error_literal(&func, Some(token.loc))));
+                }
             }
         }
 
-        functions::check_mode_compatibility(func_data, self.mode, &func, Some(&token))?;
+        if let Err(err) =
+            functions::check_mode_compatibility(func_data, self.mode, &func, Some(&token))
+        {
+            self.tolerate(RecoveryKind::ModeIncompatible, err, Some(&token.loc))?;
+            return Ok(Some(self.error_literal(&func, Some(token.loc))));
+        }
 
         // `\hspace*{len}` — `*` is a separate token (not part of the control word); consume it here.
         // Must use gullet peek/pop only: `parser.fetch()` without `consume()` advances the lexer and
@@ -707,11 +983,19 @@ impl<'a> Parser<'a> {
             };
             let structural = argument_consumes_depth(func, func_data, effective_type);
 
+            // The environment name is cut at the first character that cannot belong to it when
+            // its brace is left open.
+            let sync = if matches!(func, "\\begin" | "\\end") {
+                SyncPolicy::EnvName
+            } else {
+                SyncPolicy::Normal
+            };
             let arg = self.parse_group_of_type(
                 &format!("argument to '{}'", func),
                 effective_type,
                 is_optional,
                 structural,
+                sync,
             )?;
 
             if is_optional {
@@ -735,6 +1019,7 @@ impl<'a> Parser<'a> {
         arg_type: Option<ArgType>,
         optional: bool,
         structural: bool,
+        sync: SyncPolicy,
     ) -> ParseResult<Option<ParseNode>> {
         match arg_type {
             Some(ArgType::Color) => self.parse_color_group(optional),
@@ -750,7 +1035,16 @@ impl<'a> Parser<'a> {
                 };
                 match group {
                     Some(g) => Ok(Some(g)),
-                    None => Err(ParseError::new(format!("Expected group as {}", name), None)),
+                    None => {
+                        let tok_loc = self.fetch_ref()?.loc.clone();
+                        self.tolerate(
+                            RecoveryKind::MissingArgument,
+                            ParseError::new(format!("Expected group as {}", name), None),
+                            Some(&tok_loc),
+                        )?;
+                        let reserve = usize::from(structural);
+                        Ok(Some(self.placeholder_with_reserve(Some(tok_loc), reserve)))
+                    }
                 }
             }
             Some(ArgType::Math) | Some(ArgType::Text) => {
@@ -759,10 +1053,10 @@ impl<'a> Parser<'a> {
                     Some(ArgType::Text) => Some(Mode::Text),
                     _ => None,
                 };
-                self.parse_argument_group(optional, mode)
+                self.parse_argument_group_with(optional, mode, sync)
             }
             Some(ArgType::HBox) => {
-                let group = self.parse_argument_group(optional, Some(Mode::Text))?;
+                let group = self.parse_argument_group_with(optional, Some(Mode::Text), sync)?;
                 match group {
                     Some(g) => Ok(Some(ParseNode::Styling {
                         mode: g.mode(),
@@ -785,7 +1079,7 @@ impl<'a> Parser<'a> {
                 }
             }
             Some(ArgType::Url) => self.parse_url_group(optional),
-            None | Some(ArgType::Original) => self.parse_argument_group(optional, None),
+            None | Some(ArgType::Original) => self.parse_argument_group_with(optional, None, sync),
         }
     }
 
@@ -802,10 +1096,16 @@ impl<'a> Parser<'a> {
                 .unwrap();
 
                 if !re.is_match(&text) {
-                    return Err(ParseError::new(
-                        format!("Invalid color: '{}'", text),
-                        Some(&token),
-                    ));
+                    self.tolerate(
+                        RecoveryKind::MissingArgument,
+                        ParseError::new(format!("Invalid color: '{}'", text), Some(&token)),
+                        None,
+                    )?;
+                    return Ok(Some(ParseNode::ColorToken {
+                        mode: self.mode,
+                        color: self.error_color(),
+                        loc: None,
+                    }));
                 }
                 let mut color = text;
                 if regex_lite::Regex::new(r"^[0-9a-fA-F]{6}$")
@@ -827,23 +1127,22 @@ impl<'a> Parser<'a> {
     /// Parse a size group (e.g., "3pt", "1em").
     pub fn parse_size_group(&mut self, optional: bool) -> ParseResult<Option<ParseNode>> {
         let mut is_blank = false;
+        self.sync_lookahead_to_gullet();
 
         self.gullet.consume_spaces();
         let res = if !optional && self.gullet.future().text != "{" {
-            Some(
-                self.parse_regex_group(
-                    &regex_lite::Regex::new(r"^[-+]? *(?:$|\d+|\d+\.\d*|\.\d*) *[a-z]{0,2} *$")
-                        .unwrap(),
-                    "size",
-                )?,
-            )
+            let regex =
+                regex_lite::Regex::new(r"^[-+]? *(?:$|\d+|\d+\.\d*|\.\d*) *[a-z]{0,2} *$").unwrap();
+            match self.parse_regex_group(&regex, "size") {
+                Ok(tok) => Some(tok),
+                Err(err) => return self.fallback_size_or_none(optional, err),
+            }
         } else {
             self.parse_string_group("size", optional)?
         };
 
-        let res = match res {
-            Some(r) => r,
-            None => return Ok(None),
+        let Some(res) = res else {
+            return Ok(None);
         };
 
         let mut text = res.text.clone();
@@ -854,9 +1153,12 @@ impl<'a> Parser<'a> {
 
         let size_re =
             regex_lite::Regex::new(r"([-+]?) *(\d+(?:\.\d*)?|\.\d+) *([a-z]{2})").unwrap();
-        let m = size_re
-            .captures(&text)
-            .ok_or_else(|| ParseError::new(format!("Invalid size: '{}'", text), Some(&res)))?;
+        let Some(m) = size_re.captures(&text) else {
+            return self.fallback_size_or_none(
+                optional,
+                ParseError::new(format!("Invalid size: '{}'", text), Some(&res)),
+            );
+        };
 
         let sign = m.get(1).map_or("", |m| m.as_str());
         let magnitude = m.get(2).map_or("", |m| m.as_str());
@@ -865,10 +1167,10 @@ impl<'a> Parser<'a> {
         let number: f64 = format!("{}{}", sign, magnitude).parse().unwrap_or(0.0);
 
         if !is_valid_unit(unit) {
-            return Err(ParseError::new(
-                format!("Invalid unit: '{}'", unit),
-                Some(&res),
-            ));
+            return self.fallback_size_or_none(
+                optional,
+                ParseError::new(format!("Invalid unit: '{}'", unit), Some(&res)),
+            );
         }
 
         Ok(Some(ParseNode::Size {
@@ -880,6 +1182,19 @@ impl<'a> Parser<'a> {
             is_blank,
             loc: None,
         }))
+    }
+
+    fn fallback_size_or_none(
+        &mut self,
+        optional: bool,
+        err: ParseError,
+    ) -> ParseResult<Option<ParseNode>> {
+        self.tolerate(RecoveryKind::MissingArgument, err, None)?;
+        Ok(if optional {
+            None
+        } else {
+            Some(self.fallback_size())
+        })
     }
 
     /// Parse a URL group.
@@ -910,6 +1225,7 @@ impl<'a> Parser<'a> {
         _mode_name: &str,
         optional: bool,
     ) -> ParseResult<Option<Token>> {
+        self.sync_lookahead_to_gullet();
         let arg_token = self.gullet.scan_argument(optional)?;
         let arg_token = match arg_token {
             Some(t) => t,
@@ -973,7 +1289,17 @@ impl<'a> Parser<'a> {
         optional: bool,
         mode: Option<Mode>,
     ) -> ParseResult<Option<ParseNode>> {
-        let arg_token = self.gullet.scan_argument(optional)?;
+        self.parse_argument_group_with(optional, mode, SyncPolicy::Normal)
+    }
+
+    fn parse_argument_group_with(
+        &mut self,
+        optional: bool,
+        mode: Option<Mode>,
+        sync: SyncPolicy,
+    ) -> ParseResult<Option<ParseNode>> {
+        self.sync_lookahead_to_gullet();
+        let arg_token = self.gullet.scan_argument_with(optional, sync)?;
         let arg_token = match arg_token {
             Some(t) => t,
             None => return Ok(None),
@@ -985,20 +1311,15 @@ impl<'a> Parser<'a> {
         }
 
         self.gullet.begin_group();
-        let result: ParseResult<_> = (|| {
-            let expression = self.parse_expression(false, Some("EOF"))?;
-            self.expect("EOF", true)?;
-            Ok(expression)
-        })();
+        let result = self.parse_expression_until(Some("EOF"), true, "EOF", |_, tok| tok.is_eof());
         self.gullet.end_group();
         let result_mode = self.mode;
-        let expression = result;
 
         if mode.is_some() {
             self.switch_mode(outer_mode);
         }
 
-        let expression = expression?;
+        let expression = result?;
 
         let result = ParseNode::OrdGroup {
             mode: result_mode,
@@ -1025,8 +1346,15 @@ impl<'a> Parser<'a> {
                 (false, stripped)
             };
             let chars: Vec<char> = rest.chars().collect();
-            if chars.len() < 2 {
-                return Err(ParseError::new("\\verb assertion failed", Some(&nucleus)));
+            let unterminated =
+                chars.len() < 2 || (self.is_tolerant() && chars.first() != chars.last());
+            if unterminated {
+                self.tolerate(
+                    RecoveryKind::MissingArgument,
+                    ParseError::new("\\verb assertion failed", Some(&nucleus)),
+                    Some(&nucleus.loc),
+                )?;
+                return Ok(Some(self.error_literal(&text, Some(nucleus.loc))));
             }
             let body: String = chars[1..chars.len() - 1].iter().collect();
             return Ok(Some(ParseNode::Verb {
@@ -1254,14 +1582,37 @@ impl<'a> Parser<'a> {
     /// Parse a sub-expression from the given tokens.
     pub fn subparse(&mut self, tokens: Vec<Token>) -> ParseResult<Vec<ParseNode>> {
         let old_token = self.next_token.take();
-
-        self.gullet.push_token(Token::new("}", 0, 0));
-        self.gullet.push_tokens(tokens);
-        let parse = self.parse_expression(false, None)?;
-        self.expect("}", true)?;
-
+        let base_stack_len = self.gullet.stack_len();
+        let result = if self.is_tolerant() {
+            // Isolate `tokens` behind an EOF barrier so an unclosed `{` inside a subparsed slice
+            // (such as a CD cell) cannot consume tokens belonging to the outer stream.
+            let end_pos = tokens.first().map_or(0, |t| t.loc.end);
+            self.gullet.push_token(Token::new("EOF", end_pos, end_pos));
+            self.gullet.push_tokens(tokens);
+            self.parse_expression_until(Some("EOF"), true, "}", |p, tok| {
+                tok.is_eof() && p.gullet.stack_len() <= base_stack_len
+            })
+        } else {
+            self.gullet.push_token(Token::new("}", 0, 0));
+            self.gullet.push_tokens(tokens);
+            self.parse_expression_until(None, true, "}", |_, tok| tok.text == "}")
+        };
+        if self.is_tolerant() || result.is_err() {
+            self.gullet.truncate_stack(base_stack_len);
+        }
         self.next_token = old_token;
-        Ok(parse)
+        result
+    }
+}
+
+fn stray_kind(text: &str, mode: Mode) -> RecoveryKind {
+    match text {
+        "}" | "\\endgroup" => RecoveryKind::UnmatchedCloseBrace,
+        "\\right" => RecoveryKind::UnmatchedRightDelim,
+        "\\end" => RecoveryKind::UnclosedEnvironment,
+        "&" => RecoveryKind::TableStructure,
+        "^" | "_" if mode == Mode::Text => RecoveryKind::ModeIncompatible,
+        _ => RecoveryKind::FallbackLiteral,
     }
 }
 
@@ -1398,15 +1749,34 @@ pub fn parse_with_options(input: &str, options: &ParseOptions) -> ParseResult<Ve
 }
 
 /// Parse a LaTeX string with custom [`ParseOptions`], returning both the AST and any
-/// [`ParseDiagnostic`]s recorded when `options.throw_on_error` is `false`.
+/// [`ParseDiagnostic`](crate::ParseDiagnostic)s recorded when `options.throw_on_error` is `false`.
 pub fn parse_tolerant(input: &str, options: &ParseOptions) -> ParseResult<TolerantParseOutput> {
     let (inner, base_offset) = strip_outer_math_delimiters_with_offset(input);
     let mut parser = Parser::new_with_options(inner, options.clone()).with_base_offset(base_offset);
-    let nodes = parser.parse()?;
+    let nodes = match parser.parse() {
+        Ok(nodes) => nodes,
+        Err(e) => {
+            // Last resort: the whole input as one error literal.
+            let loc = e.loc.clone();
+            parser.tolerate(RecoveryKind::FallbackLiteral, e, loc.as_ref())?;
+            vec![parser.error_literal(inner, loc)]
+        }
+    };
     Ok(TolerantParseOutput {
         nodes,
-        diagnostics: parser.diagnostics,
+        diagnostics: parser.gullet.recovery.take_diagnostics(),
     })
+}
+
+/// Tokens that `parse_atom` consumes in its script loop even when there is no base atom
+/// (`'`, `^`, `_`, `\limits`, `\nolimits`, Unicode super/subscripts), which strict mode accepts.
+fn is_script_token(text: &str) -> bool {
+    matches!(text, "'" | "^" | "_" | "\\limits" | "\\nolimits")
+        || text
+            .chars()
+            .next()
+            .and_then(crate::unicode_sup_sub::unicode_sub_sup)
+            .is_some()
 }
 
 #[cfg(test)]

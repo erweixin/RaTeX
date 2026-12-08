@@ -244,6 +244,14 @@ fn extract_textord_num(node: &ParseNode) -> Option<usize> {
     }
 }
 
+fn infix_loc(ctx: &FunctionContext) -> Option<ratex_lexer::token::SourceLocation> {
+    if ctx.parser.is_tolerant() {
+        ctx.token.as_ref().map(|t| t.loc.clone())
+    } else {
+        None
+    }
+}
+
 fn handle_above_infix(
     ctx: &mut FunctionContext,
     args: Vec<ParseNode>,
@@ -258,7 +266,7 @@ fn handle_above_infix(
         mode: ctx.parser.mode,
         replace_with: "\\\\abovefrac".to_string(),
         size,
-        loc: None,
+        loc: infix_loc(ctx),
     })
 }
 
@@ -309,6 +317,6 @@ fn handle_infix(
         mode: ctx.parser.mode,
         replace_with: replace_with.to_string(),
         size: None,
-        loc: None,
+        loc: infix_loc(ctx),
     })
 }
