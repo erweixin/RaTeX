@@ -1,7 +1,7 @@
 use ratex_lexer::token::{SourceLocation, Token};
 use unicode_normalization::UnicodeNormalization;
 
-use crate::error::{ParseError, ParseResult};
+use crate::error::{ParseDiagnostic, ParseError, ParseOptions, ParseResult, TolerantParseOutput};
 use crate::functions::{self, ArgType, FunctionContext, FUNCTIONS};
 use crate::macro_expander::{MacroExpander, IMPLICIT_COMMANDS};
 use crate::parse_node::{AtomFamily, Mode, ParseNode};
@@ -30,10 +30,17 @@ pub struct Parser<'a> {
     depth_budget: DepthBudget,
     next_token: Option<Token>,
     pub equation_counter: usize,
+    pub options: ParseOptions,
+    pub diagnostics: Vec<ParseDiagnostic>,
+    base_offset: usize,
 }
 
 impl<'a> Parser<'a> {
     pub fn new(input: &'a str) -> Self {
+        Self::new_with_options(input, ParseOptions::default())
+    }
+
+    pub fn new_with_options(input: &'a str, options: ParseOptions) -> Self {
         let depth_budget = DepthBudget::new(MAX_INPUT_DEPTH);
         Self {
             mode: Mode::Math,
@@ -42,7 +49,15 @@ impl<'a> Parser<'a> {
             depth_budget,
             next_token: None,
             equation_counter: 0,
+            options,
+            diagnostics: Vec::new(),
+            base_offset: 0,
         }
+    }
+
+    pub(crate) fn with_base_offset(mut self, base_offset: usize) -> Self {
+        self.base_offset = base_offset;
+        self
     }
 
     // ── Token management ────────────────────────────────────────────────
@@ -1358,20 +1373,40 @@ fn is_valid_unit(unit: &str) -> bool {
 /// If the whole expression is wrapped in TeX inline/display math delimiters, parse the inside only.
 /// The parser already runs in math mode; a leading `$` would otherwise hit the `$` / `\\(` "switch to math"
 /// handler, which is disallowed in math mode (see `functions::math`).
-fn strip_outer_math_delimiters(input: &str) -> &str {
+fn strip_outer_math_delimiters_with_offset(input: &str) -> (&str, usize) {
     let s = input.trim();
-    if s.len() >= 4 && s.starts_with("$$") && s.ends_with("$$") {
-        return s[2..s.len() - 2].trim();
-    }
-    if s.len() >= 2 && s.starts_with('$') && s.ends_with('$') {
-        return s[1..s.len() - 1].trim();
-    }
-    s
+    let inner = if s.len() >= 4 && s.starts_with("$$") && s.ends_with("$$") {
+        s[2..s.len() - 2].trim()
+    } else if s.len() >= 2 && s.starts_with('$') && s.ends_with('$') {
+        s[1..s.len() - 1].trim()
+    } else {
+        s
+    };
+    let offset = (inner.as_ptr() as usize).saturating_sub(input.as_ptr() as usize);
+    (inner, offset)
 }
 
 /// Convenience function: parse a LaTeX string and return the AST.
 pub fn parse(input: &str) -> ParseResult<Vec<ParseNode>> {
-    Parser::new(strip_outer_math_delimiters(input)).parse()
+    let (inner, _) = strip_outer_math_delimiters_with_offset(input);
+    Parser::new(inner).parse()
+}
+
+/// Parse a LaTeX string with custom [`ParseOptions`] (such as `throw_on_error: false`).
+pub fn parse_with_options(input: &str, options: &ParseOptions) -> ParseResult<Vec<ParseNode>> {
+    Ok(parse_tolerant(input, options)?.nodes)
+}
+
+/// Parse a LaTeX string with custom [`ParseOptions`], returning both the AST and any
+/// [`ParseDiagnostic`]s recorded when `options.throw_on_error` is `false`.
+pub fn parse_tolerant(input: &str, options: &ParseOptions) -> ParseResult<TolerantParseOutput> {
+    let (inner, base_offset) = strip_outer_math_delimiters_with_offset(input);
+    let mut parser = Parser::new_with_options(inner, options.clone()).with_base_offset(base_offset);
+    let nodes = parser.parse()?;
+    Ok(TolerantParseOutput {
+        nodes,
+        diagnostics: parser.diagnostics,
+    })
 }
 
 #[cfg(test)]
