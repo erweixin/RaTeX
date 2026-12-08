@@ -262,26 +262,28 @@ pub fn parse_array(
             }
             parser.consume();
         } else if next == "\\end" {
-            // Check for trailing empty row and remove it
-            let is_empty_trailing = if let Some(s) = style {
-                if s == StyleStr::Text || s == StyleStr::Display {
-                    if let ParseNode::Styling { body: ref sb, .. } = cell {
-                        if let Some(ParseNode::OrdGroup { body: ref ob, .. }) = sb.first() {
-                            ob.is_empty()
+            // Arrays terminate newlines with `\crcr`, which consumes a trailing `\cr` only when
+            // the last row consists of a single empty cell (matching KaTeX `array.ts`).
+            let is_empty_trailing = row.len() == 1
+                && if let Some(s) = style {
+                    if s == StyleStr::Text || s == StyleStr::Display {
+                        if let ParseNode::Styling { body: ref sb, .. } = cell {
+                            if let Some(ParseNode::OrdGroup { body: ref ob, .. }) = sb.first() {
+                                ob.is_empty()
+                            } else {
+                                false
+                            }
                         } else {
                             false
                         }
                     } else {
                         false
                     }
+                } else if let ParseNode::OrdGroup { body: ref ob, .. } = cell {
+                    ob.is_empty()
                 } else {
                     false
-                }
-            } else if let ParseNode::OrdGroup { body: ref ob, .. } = cell {
-                ob.is_empty()
-            } else {
-                false
-            };
+                };
 
             let row_tag = extract_trailing_tag_from_last_cell(&mut row, config.auto_number)?;
             row_tags.push(row_tag);
