@@ -7,9 +7,10 @@ use template::{token_cost, Template};
 use ratex_lexer::token::{SourceLocation, Token};
 use ratex_lexer::Lexer;
 
-use crate::error::{ParseError, ParseResult};
+use crate::error::{ParseError, ParseResult, RecoveryKind};
 use crate::functions::FUNCTIONS;
 use crate::parse_node::Mode;
+use crate::recovery::{ends_argument, Recovery, SyncPolicy};
 use crate::stack_safety::{DepthBudget, MAX_INPUT_DEPTH};
 
 /// Commands that act like macros but aren't defined as a macro, function, or symbol.
@@ -78,6 +79,8 @@ pub struct MacroExpander<'a> {
     max_expand: usize,
     depth_budget: DepthBudget,
     expand_tokens_depth: usize,
+    /// Recovery policy and the diagnostic sink shared with the parser.
+    pub(crate) recovery: Recovery<'a>,
 }
 
 // Builtins never change in place. Each parse stores only its own overrides;
@@ -93,6 +96,7 @@ static BUILTINS: LazyLock<HashMap<String, Arc<StoredMacro>>> = LazyLock::new(|| 
         max_expand: 1000,
         depth_budget: DepthBudget::new(MAX_INPUT_DEPTH),
         expand_tokens_depth: 0,
+        recovery: Recovery::strict(""),
     };
     me.load_builtins();
     me.macros.current
@@ -297,7 +301,84 @@ impl<'a> MacroExpander<'a> {
             max_expand: 1000,
             depth_budget,
             expand_tokens_depth: 0,
+            recovery: Recovery::strict(input),
         }
+    }
+
+    pub(crate) fn stack_len(&self) -> usize {
+        self.stack.len()
+    }
+
+    pub(crate) fn truncate_stack(&mut self, len: usize) {
+        self.stack.truncate(len);
+    }
+
+    #[cfg(feature = "mhchem")]
+    fn error_literal_tokens(
+        &mut self,
+        raw_text: &str,
+        loc: SourceLocation,
+    ) -> ParseResult<Vec<Token>> {
+        if self.depth_budget.remaining() < 2 {
+            let ch = raw_text.chars().next().unwrap_or('?');
+            let s = ch.to_string();
+            self.allocation_budget
+                .charge(Some(Cost::token(&s)), "error literal fallback")?;
+            return Ok(vec![Token {
+                text: s,
+                loc,
+                noexpand: false,
+                treat_as_relax: false,
+            }]);
+        }
+
+        let error_color = self.recovery.error_color().to_string();
+        let mut forward: Vec<Token> = Vec::new();
+        let mut push_tok = |text: &str| -> ParseResult<()> {
+            self.allocation_budget
+                .charge(Some(Cost::token(text)), "error literal token")?;
+            forward.push(Token {
+                text: text.to_string(),
+                loc: loc.clone(),
+                noexpand: false,
+                treat_as_relax: false,
+            });
+            Ok(())
+        };
+
+        push_tok("\\textcolor")?;
+        push_tok("{")?;
+        push_tok(&error_color)?;
+        push_tok("}")?;
+        push_tok("{")?;
+        push_tok("\\text")?;
+        push_tok("{")?;
+        for ch in raw_text.chars() {
+            let escaped = match ch {
+                '\\' => "\\textbackslash",
+                '{' => "\\{",
+                '}' => "\\}",
+                '$' => "\\$",
+                '&' => "\\&",
+                '#' => "\\#",
+                '%' => "\\%",
+                '_' => "\\_",
+                '^' => "\\textasciicircum",
+                '~' => "\\textasciitilde",
+                ' ' | '\n' | '\r' | '\t' => "\\ ",
+                _ => {
+                    let mut buf = [0u8; 4];
+                    let s = ch.encode_utf8(&mut buf);
+                    push_tok(s)?;
+                    continue;
+                }
+            };
+            push_tok(escaped)?;
+        }
+        push_tok("}")?;
+        push_tok("}")?;
+        forward.reverse();
+        Ok(forward)
     }
 
     fn load_builtins(&mut self) {
@@ -830,60 +911,81 @@ impl<'a> MacroExpander<'a> {
             "\\char".to_string(),
             MacroDefinition::Function(|me: &mut MacroExpander| -> ParseResult<Vec<Token>> {
                 let mut tok = me.pop_token();
-                let mut number: i64;
-                let base: Option<u32>;
-
-                if tok.text == "'" {
-                    base = Some(8);
+                let base: u32 = if tok.text == "'" {
                     tok = me.pop_token();
+                    8
                 } else if tok.text == "\"" {
-                    base = Some(16);
                     tok = me.pop_token();
+                    16
                 } else if tok.text == "`" {
                     tok = me.pop_token();
-                    if tok.text.starts_with('\\') {
-                        number = tok.text.chars().nth(1).map_or(0, |c| c as i64);
+                    if me.is_tolerant() && ends_argument(&tok.text) {
+                        let loc = tok.loc.clone();
+                        me.push_token(tok);
+                        me.record_diagnostic(
+                            RecoveryKind::MissingArgument,
+                            "Expected character after \\char`",
+                            &loc,
+                        );
+                        return me.invalid_char_tokens(&loc);
+                    }
+                    let number = if tok.text.starts_with('\\') {
+                        tok.text.chars().nth(1).map_or(0, |c| c as i64)
                     } else {
-                        number = tok.text.chars().next().map_or(0, |c| c as i64);
-                    }
-                    let text = me
-                        .allocation_budget
-                        .format(format_args!("\\@char{{{number}}}"))?;
-                    let mut tokens = lex_string_to_stack_tokens(&text, &me.allocation_budget)?;
-                    for t in &mut tokens {
-                        t.loc = tok.loc.clone();
-                    }
-                    return Ok(tokens);
+                        tok.text.chars().next().map_or(0, |c| c as i64)
+                    };
+                    return me.char_tokens(number, &tok.loc);
                 } else {
-                    base = Some(10);
+                    10
+                };
+
+                if me.is_tolerant() && ends_argument(&tok.text) {
+                    let loc = tok.loc.clone();
+                    me.push_token(tok);
+                    me.record_diagnostic(
+                        RecoveryKind::MissingArgument,
+                        "Missing number after \\char",
+                        &loc,
+                    );
+                    return me.invalid_char_tokens(&loc);
                 }
 
-                if let Some(b) = base {
-                    number = i64::from_str_radix(&tok.text, b).unwrap_or(0);
-                    loop {
-                        let next = me.future().text.clone();
-                        if let Ok(d) = i64::from_str_radix(&next, b) {
-                            me.pop_token();
-                            number = number
-                                .checked_mul(i64::from(b))
-                                .and_then(|n| n.checked_add(d))
-                                .ok_or_else(|| ParseError::msg("\\char number out of range"))?;
-                        } else {
-                            break;
+                let mut number = match i64::from_str_radix(&tok.text, base) {
+                    Ok(n) => n,
+                    Err(_) if me.is_tolerant() => {
+                        me.record_diagnostic(
+                            RecoveryKind::MissingArgument,
+                            format!("Invalid number '{}' for \\char", tok.text),
+                            &tok.loc,
+                        );
+                        return me.invalid_char_tokens(&tok.loc);
+                    }
+                    Err(_) => 0,
+                };
+                loop {
+                    let next = me.future().text.clone();
+                    if let Ok(d) = i64::from_str_radix(&next, base) {
+                        me.pop_token();
+                        match number
+                            .checked_mul(i64::from(base))
+                            .and_then(|n| n.checked_add(d))
+                        {
+                            Some(n) => number = n,
+                            None => {
+                                me.tolerate(
+                                    RecoveryKind::MissingArgument,
+                                    ParseError::msg("\\char number out of range"),
+                                    Some(&tok.loc),
+                                )?;
+                                return me.invalid_char_tokens(&tok.loc);
+                            }
                         }
+                    } else {
+                        break;
                     }
-                } else {
-                    number = 0;
                 }
 
-                let text = me
-                    .allocation_budget
-                    .format(format_args!("\\@char{{{number}}}"))?;
-                let mut tokens = lex_string_to_stack_tokens(&text, &me.allocation_budget)?;
-                for t in &mut tokens {
-                    t.loc = tok.loc.clone();
-                }
-                Ok(tokens)
+                me.char_tokens(number, &tok.loc)
             }),
         );
 
@@ -958,36 +1060,65 @@ impl<'a> MacroExpander<'a> {
         // \\ce / \\pu: KaTeX mhchem 3.3.0 (Rust port in `crate::mhchem`)
         self.macros.set(
             "\\ce".to_string(),
-            MacroDefinition::Function(|me: &mut MacroExpander| -> ParseResult<Vec<Token>> {
-                let args = me.consume_args(1)?;
-                let s = crate::mhchem::arg_tokens_with_resources(&args[0], &me.allocation_budget)
-                    .map_err(|e| ParseError::msg(e.to_string()))?;
-                let tex = crate::mhchem::chem_parse_str_with_resources(
-                    &s,
-                    "ce",
-                    me.depth_budget.clone(),
-                    me.allocation_budget.clone(),
-                )
-                .map_err(|e| ParseError::msg(format!("\\ce: {e}")))?;
-                lex_string_to_stack_tokens(&tex, &me.allocation_budget)
-            }),
+            MacroDefinition::Function(|me| me.expand_mhchem("\\ce", "ce")),
         );
         self.macros.set(
             "\\pu".to_string(),
-            MacroDefinition::Function(|me: &mut MacroExpander| -> ParseResult<Vec<Token>> {
-                let args = me.consume_args(1)?;
-                let s = crate::mhchem::arg_tokens_with_resources(&args[0], &me.allocation_budget)
-                    .map_err(|e| ParseError::msg(e.to_string()))?;
-                let tex = crate::mhchem::chem_parse_str_with_resources(
-                    &s,
-                    "pu",
-                    me.depth_budget.clone(),
-                    me.allocation_budget.clone(),
-                )
-                .map_err(|e| ParseError::msg(format!("\\pu: {e}")))?;
-                lex_string_to_stack_tokens(&tex, &me.allocation_budget)
-            }),
+            MacroDefinition::Function(|me| me.expand_mhchem("\\pu", "pu")),
         );
+    }
+
+    fn char_tokens(&self, number: i64, loc: &SourceLocation) -> ParseResult<Vec<Token>> {
+        let text = self
+            .allocation_budget
+            .format(format_args!("\\@char{{{number}}}"))?;
+        let mut tokens = lex_string_to_stack_tokens(&text, &self.allocation_budget)?;
+        for t in &mut tokens {
+            t.loc = loc.clone();
+        }
+        Ok(tokens)
+    }
+
+    fn invalid_char_tokens(&self, loc: &SourceLocation) -> ParseResult<Vec<Token>> {
+        let mut tokens = lex_string_to_stack_tokens("\\@char{invalid}", &self.allocation_budget)?;
+        for t in &mut tokens {
+            t.loc = loc.clone();
+        }
+        Ok(tokens)
+    }
+
+    #[cfg(feature = "mhchem")]
+    fn expand_mhchem(&mut self, cmd: &str, mode: &str) -> ParseResult<Vec<Token>> {
+        let arg = self.consume_arg(None)?;
+        let loc = arg.start.loc.clone();
+        let s = match crate::mhchem::arg_tokens_with_resources(&arg.tokens, &self.allocation_budget)
+        {
+            Ok(s) => s,
+            Err(e) => {
+                self.tolerate(
+                    RecoveryKind::FallbackLiteral,
+                    ParseError::msg(e.to_string()),
+                    Some(&loc),
+                )?;
+                return self.error_literal_tokens(cmd, loc);
+            }
+        };
+        match crate::mhchem::chem_parse_str_with_resources(
+            &s,
+            mode,
+            self.depth_budget.clone(),
+            self.allocation_budget.clone(),
+        ) {
+            Ok(tex) => lex_string_to_stack_tokens(&tex, &self.allocation_budget),
+            Err(e) => {
+                self.tolerate(
+                    RecoveryKind::FallbackLiteral,
+                    ParseError::msg(format!("{cmd}: {e}")),
+                    Some(&loc),
+                )?;
+                self.error_literal_tokens(&format!("{cmd}{{{s}}}"), loc)
+            }
+        }
     }
 
     pub fn set_macro(&mut self, name: String, def: MacroDefinition) {
@@ -1121,10 +1252,16 @@ impl<'a> MacroExpander<'a> {
         let def = self.macros.get_shared(name).cloned();
         let Some(def) = def else {
             if expandable_only && name.starts_with('\\') && !self.is_defined(name) {
-                return Err(ParseError::new(
-                    format!("Undefined control sequence: {}", name),
-                    Some(&top_token),
-                ));
+                self.tolerate(
+                    RecoveryKind::UnknownCommand,
+                    ParseError::new(
+                        format!("Undefined control sequence: {}", name),
+                        Some(&top_token),
+                    ),
+                    None,
+                )?;
+                self.push_token(top_token);
+                return Ok(false);
             }
             self.push_token(top_token);
             return Ok(false);
@@ -1249,48 +1386,126 @@ impl<'a> MacroExpander<'a> {
 
     /// Consume a single argument from the token stream.
     pub fn consume_arg(&mut self, delims: Option<&[&str]>) -> ParseResult<ConsumedArg> {
-        let is_delimited = delims.is_some_and(|d| !d.is_empty());
+        self.consume_arg_with(delims, SyncPolicy::Normal)
+    }
+
+    /// [`Self::consume_arg`] with an explicit sync policy for cutting an unclosed brace in
+    /// tolerant mode.
+    pub(crate) fn consume_arg_with(
+        &mut self,
+        delims: Option<&[&str]>,
+        policy: SyncPolicy,
+    ) -> ParseResult<ConsumedArg> {
+        let expected_delim = delims.and_then(|d| d.last()).copied();
+        let is_delimited = expected_delim.is_some();
         if !is_delimited {
             self.consume_spaces();
         }
 
         let start = self.future().clone();
-        let mut tokens = Vec::new();
-        let mut depth: i32 = 0;
+        if self.is_tolerant() && !is_delimited && ends_argument(&start.text) {
+            self.record_diagnostic(
+                RecoveryKind::MissingArgument,
+                format!("Missing argument before '{}'", start.text),
+                &start.loc,
+            );
+            let placeholder_text = if self.mode == Mode::Math {
+                "\\square"
+            } else {
+                "?"
+            };
+            let placeholder = Token::new(placeholder_text, start.loc.start, start.loc.start);
+            return Ok(ConsumedArg {
+                tokens: vec![placeholder],
+                start: start.clone(),
+                end: start,
+            });
+        }
+
+        let mut tokens: Vec<Token> = Vec::new();
         let end_tok;
 
         loop {
             let tok = self.pop_token();
 
             if tok.text == "{" {
-                depth += 1;
-            } else if tok.text == "}" {
-                depth -= 1;
-                if depth == -1 {
-                    return Err(ParseError::new("Extra }", Some(&tok)));
+                tokens.push(tok);
+                let offset = tokens.len();
+                let scan = self.scan_balanced(policy);
+                tokens.extend(scan.tokens);
+                if scan.open == 0 {
+                    tokens.push(scan.end.clone());
+                    if !is_delimited {
+                        end_tok = scan.end;
+                        break;
+                    }
+                    continue;
                 }
+                // Unclosed brace: the EOF token is back in the stream.
+                let eof = scan.end;
+                if self.is_tolerant() {
+                    if let Some((at, open)) = scan.cut {
+                        // Hand the sync token and everything after it back to the caller.
+                        end_tok = self.cut_at_sync_point(&mut tokens, (offset + at, open));
+                        break;
+                    }
+                }
+                self.tolerate(
+                    RecoveryKind::UnclosedBrace,
+                    ParseError::new("Unexpected end of input in a macro argument", Some(&eof)),
+                    None,
+                )?;
+                for _ in 0..scan.open {
+                    tokens.push(Token::new("}", eof.loc.start, eof.loc.start));
+                }
+                end_tok = eof;
+                break;
+            } else if tok.text == "}" {
+                self.tolerate(
+                    RecoveryKind::MissingArgument,
+                    ParseError::new("Extra }", Some(&tok)),
+                    None,
+                )?;
+                self.push_token(tok.clone());
+                end_tok = tok;
+                break;
             } else if tok.is_eof() {
-                return Err(ParseError::new(
-                    "Unexpected end of input in a macro argument",
-                    Some(&tok),
-                ));
+                self.tolerate(
+                    RecoveryKind::MissingArgument,
+                    ParseError::new("Unexpected end of input in a macro argument", Some(&tok)),
+                    None,
+                )?;
+                self.push_token(tok.clone());
+                end_tok = tok;
+                break;
+            } else if self.is_tolerant()
+                && is_delimited
+                && ends_argument(&tok.text)
+                && !delims.is_some_and(|d| d.contains(&tok.text.as_str()))
+            {
+                self.push_token(tok.clone());
+                self.record_diagnostic(
+                    RecoveryKind::MissingArgument,
+                    format!(
+                        "Expected '{}', got '{}'",
+                        expected_delim.unwrap_or("]"),
+                        tok.text
+                    ),
+                    &tok.loc,
+                );
+                end_tok = tok;
+                break;
             }
 
-            if depth == 0 && !is_delimited {
+            if !is_delimited {
                 end_tok = tok.clone();
                 tokens.push(tok);
                 break;
             }
 
-            if let Some(delims) = delims {
-                if is_delimited && depth == 0 {
-                    if let Some(last) = delims.last() {
-                        if tok.text == *last {
-                            end_tok = tok;
-                            break;
-                        }
-                    }
-                }
+            if expected_delim == Some(tok.text.as_str()) {
+                end_tok = tok;
+                break;
             }
             tokens.push(tok);
         }
@@ -1322,41 +1537,38 @@ impl<'a> MacroExpander<'a> {
     /// Scan a function argument (optional or mandatory).
     /// Pushes an EOF token to mark the end, then pushes the argument tokens.
     pub fn scan_argument(&mut self, is_optional: bool) -> ParseResult<Option<Token>> {
-        if is_optional {
+        self.scan_argument_with(is_optional, SyncPolicy::Normal)
+    }
+
+    /// [`Self::scan_argument`] with an explicit sync policy (see [`SyncPolicy`]).
+    pub(crate) fn scan_argument_with(
+        &mut self,
+        is_optional: bool,
+        policy: SyncPolicy,
+    ) -> ParseResult<Option<Token>> {
+        let (arg, start_loc) = if is_optional {
             self.consume_spaces();
             if self.future().text != "[" {
                 return Ok(None);
             }
             let start = self.pop_token();
-            let arg = self.consume_arg(Some(&["]"]))?;
-            let end = &arg.end;
-            let end_loc = end.loc.clone();
-
-            self.push_token(Token::new("EOF", end_loc.start, end_loc.end));
-            self.push_tokens(arg.tokens);
-
-            let result = Token {
-                text: String::new(),
-                loc: SourceLocation::range(&start.loc, &end_loc),
-                noexpand: false,
-                treat_as_relax: false,
-            };
-            Ok(Some(result))
+            (self.consume_arg_with(Some(&["]"]), policy)?, start.loc)
         } else {
-            let arg = self.consume_arg(None)?;
-            let end_loc = arg.end.loc.clone();
+            let arg = self.consume_arg_with(None, policy)?;
+            let start_loc = arg.start.loc.clone();
+            (arg, start_loc)
+        };
+        let end_loc = arg.end.loc.clone();
 
-            self.push_token(Token::new("EOF", end_loc.start, end_loc.end));
-            self.push_tokens(arg.tokens);
+        self.push_token(Token::new("EOF", end_loc.start, end_loc.end));
+        self.push_tokens(arg.tokens);
 
-            let result = Token {
-                text: String::new(),
-                loc: SourceLocation::range(&arg.start.loc, &end_loc),
-                noexpand: false,
-                treat_as_relax: false,
-            };
-            Ok(Some(result))
-        }
+        Ok(Some(Token {
+            text: String::new(),
+            loc: SourceLocation::range(&start_loc, &end_loc),
+            noexpand: false,
+            treat_as_relax: false,
+        }))
     }
 
     /// Check if a command name is currently defined.
@@ -1397,18 +1609,27 @@ fn handle_newcommand(
         .last()
         .map_or_else(String::new, |t| t.text.clone());
 
-    let exists = me.is_defined(&name);
-    if exists && !exists_ok {
-        return Err(ParseError::msg(format!(
-            "\\newcommand{{{}}} attempting to redefine {}; use \\renewcommand",
-            name, name
-        )));
-    }
-    if !exists && !nonexists_ok {
-        return Err(ParseError::msg(format!(
-            "\\renewcommand{{{}}} when command {} does not yet exist; use \\newcommand",
-            name, name
-        )));
+    let mut should_define = !(me.is_tolerant() && ends_argument(&name_arg.start.text));
+    if should_define {
+        let exists = me.is_defined(&name);
+        if exists && !exists_ok {
+            me.tolerate(
+                RecoveryKind::MisplacedModifier,
+                ParseError::msg(format!(
+                    "\\newcommand{{{name}}} attempting to redefine {name}; use \\renewcommand"
+                )),
+                Some(&name_arg.start.loc),
+            )?;
+            should_define = false;
+        } else if !exists && !nonexists_ok {
+            me.tolerate(
+                RecoveryKind::MisplacedModifier,
+                ParseError::msg(format!(
+                    "\\renewcommand{{{name}}} when command {name} does not yet exist; use \\newcommand"
+                )),
+                Some(&name_arg.start.loc),
+            )?;
+        }
     }
 
     me.consume_spaces();
@@ -1416,17 +1637,40 @@ fn handle_newcommand(
     if me.future().text == "[" {
         me.pop_token();
         let narg_tok = me.pop_token();
-        num_args = narg_tok.text.parse().unwrap_or(0);
-        let close = me.pop_token();
-        if close.text != "]" {
-            return Err(ParseError::msg("Expected ] in \\newcommand"));
+        if me.is_tolerant() && ends_argument(&narg_tok.text) {
+            let loc = narg_tok.loc.clone();
+            me.push_token(narg_tok);
+            me.record_diagnostic(
+                RecoveryKind::MissingArgument,
+                "Expected ] in \\newcommand",
+                &loc,
+            );
+            return Ok(vec![]);
+        }
+        if me.is_tolerant() && narg_tok.text == "]" {
+            // Empty [] -> 0 args, already consumed closing ]
+        } else {
+            num_args = narg_tok.text.parse().unwrap_or(0);
+            let close = me.pop_token();
+            if close.text != "]" {
+                me.tolerate(
+                    RecoveryKind::MissingArgument,
+                    ParseError::msg("Expected ] in \\newcommand"),
+                    Some(&close.loc),
+                )?;
+                if ends_argument(&close.text) || close.text == "{" {
+                    me.push_token(close);
+                }
+            }
         }
     }
 
     let body_arg = me.consume_arg(None)?;
     let tokens = body_arg.tokens;
 
-    me.set_macro(name, MacroDefinition::Tokens { tokens, num_args });
+    if should_define && (!me.is_tolerant() || !name.is_empty()) {
+        me.set_macro(name, MacroDefinition::Tokens { tokens, num_args });
+    }
     Ok(vec![])
 }
 

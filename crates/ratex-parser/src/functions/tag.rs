@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use crate::error::{ParseError, ParseResult};
+use crate::error::{ParseError, ParseResult, RecoveryKind};
 use crate::functions::{define_function_full, FunctionContext, FunctionSpec};
 use crate::parse_node::{Mode, ParseNode};
 
@@ -38,10 +38,18 @@ fn handle_tag(
 
     // Scan the unexpanded argument, then expand all of it in text mode, as for
     // `\text`. This also restores the outer mode on both success and error.
-    let arg = ctx
-        .parser
-        .parse_argument_group(false, Some(Mode::Text))?
-        .ok_or_else(|| ParseError::msg("\\tag requires an argument"))?;
+    let arg = match ctx.parser.parse_argument_group(false, Some(Mode::Text))? {
+        Some(a) => a,
+        None => {
+            let loc = ctx.token.as_ref().map(|t| t.loc.clone());
+            ctx.parser.tolerate(
+                RecoveryKind::MissingArgument,
+                ParseError::msg("\\tag requires an argument"),
+                loc.as_ref(),
+            )?;
+            ctx.parser.placeholder_with_reserve(loc, 1)
+        }
+    };
 
     let inner = match arg {
         ParseNode::OrdGroup { body, .. } => body,
