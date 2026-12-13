@@ -710,6 +710,11 @@ fn missing_glyph_width_em(ch: char) -> f64 {
         0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF => 1.0,
         // Hangul syllables
         0xAC00..=0xD7AF => 1.0,
+        // CJK symbols and punctuation (、。【】「」〜)
+        // (U+302A–302F are combining tone marks, so they keep the default)
+        0x3000..=0x3029 | 0x3030..=0x303F => 1.0,
+        // Enclosed alphanumerics (①②), Number Forms (Ⅰ Ⅱ), reference mark (※)
+        0x2460..=0x24FF | 0x2150..=0x218F | 0x203B => 1.0,
         // Fullwidth ASCII, punctuation, currency
         0xFF01..=0xFF60 | 0xFFE0..=0xFFEE => 1.0,
         // Emoji / pictographs in supplementary planes (e.g. U+1F60A 😊) and related blocks:
@@ -6691,6 +6696,14 @@ mod missing_glyph_width_em_tests {
             "tall placeholder box must not push \\sqrt past KaTeX's small-surd threshold"
         );
         assert!((emoji_h - 0.74).abs() < 1e-9);
+    }
+
+    #[test]
+    fn cjk_punctuation_and_enclosed_numbers_are_one_em() {
+        for ch in ['、', '。', '【', '】', '「', '〜', '①', '⑳', 'Ⅱ', 'ⅳ', '※'] {
+            assert_eq!(missing_glyph_width_em(ch), 1.0, "{ch}");
+        }
+        assert_eq!(missing_glyph_width_em('\u{302A}'), 0.5); // combining tone mark
     }
 
     #[test]
