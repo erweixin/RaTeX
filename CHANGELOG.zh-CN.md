@@ -12,6 +12,8 @@
 
 ### 修复
 
+- 数学模式中的中日文标点（`、。【】「」〜`）、带圈数字（`①`）、罗马数字（`Ⅱ`）和 `※`
+  现回退到 CJK 字体并按 1em 宽度排版，不再以 `Main-Regular` 和 0.5em 宽度绘制而与后一个字形重叠。
 - 含 `prooftree` 的解析树可以从其自身的 JSON 反序列化：值为 false 时省略的 `rootAtTop`
   现按 false 读取，不再报错 ``missing field `rootAtTop` ``。
 
