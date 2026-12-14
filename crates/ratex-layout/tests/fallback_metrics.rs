@@ -164,3 +164,76 @@ fn separate_calls_do_not_retain_metrics_or_change_legacy_output() {
         measured
     );
 }
+
+#[test]
+fn provider_selects_unicode_fallback_independently_of_width() {
+    use ratex_types::DisplayItem;
+    let options = LayoutOptions::default();
+    for width in [0.46, 1.23] {
+        let mut calls = Vec::new();
+        let tree = ratex_layout::layout_with_fallback_provider(
+            &parse(r"①1\text{①}").unwrap(),
+            &options,
+            |ch| {
+                calls.push(ch);
+                Some(FallbackGlyphMetrics {
+                    width,
+                    height: 0.8,
+                    depth: 0.1,
+                })
+            },
+        );
+        assert_eq!(calls, ['①']);
+        validate_layout(&tree).unwrap();
+        let display = to_display_list(&tree);
+        for index in [0, 2] {
+            assert!(
+                matches!(&display.items[index], DisplayItem::GlyphPath {font, ..} if font == "CJK-Regular")
+            );
+        }
+        assert!(
+            matches!(&display.items[1], DisplayItem::GlyphPath {x, font, ..} if (*x-width).abs()<1e-9 && font=="Main-Regular")
+        );
+    }
+}
+
+#[test]
+fn provider_caches_misses_and_preserves_default_output() {
+    let ast = parse(r"\left(中①\middle|\text{中①}x^2\right)").unwrap();
+    let options = LayoutOptions::default();
+    let mut calls = Vec::new();
+    let tree = ratex_layout::layout_with_fallback_provider(&ast, &options, |ch| {
+        calls.push(ch);
+        None
+    });
+    calls.sort();
+    assert_eq!(calls, ['①', '中']);
+    assert_eq!(output(&tree), output(&layout(&ast, &options)));
+}
+
+#[test]
+fn measured_symbols_follow_tex_scaling_and_special_text_modes() {
+    for (source, scale) in [
+        (r"{\scriptstyle\text{①}}", 0.7),
+        (r"\verb|①|", 1.0),
+        (r"\operatorname{①}", 1.0),
+    ] {
+        let tree = ratex_layout::layout_with_fallback_provider(
+            &parse(source).unwrap(),
+            &LayoutOptions::default(),
+            |ch| {
+                assert_eq!(ch, '①');
+                Some(FallbackGlyphMetrics {
+                    width: 0.6,
+                    height: 0.8,
+                    depth: 0.1,
+                })
+            },
+        );
+        assert!(
+            (tree.width - 0.6 * scale).abs() < 1e-9,
+            "{source}: {}",
+            tree.width
+        );
+    }
+}

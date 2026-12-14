@@ -10,6 +10,10 @@
 
 ## [Unreleased]
 
+### 新增
+
+- Rust 宿主可通过 `layout_with_fallback_provider` 按需测量缺失的符号，并使用自己的 Unicode 回退字体绘制。
+
 ### 修复
 
 - 含 `prooftree` 的解析树可以从其自身的 JSON 反序列化：值为 false 时省略的 `rootAtTop`

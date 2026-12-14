@@ -11,6 +11,10 @@ section.
 
 ## [Unreleased]
 
+### Added
+
+- Rust hosts can use `layout_with_fallback_provider` to measure missing symbols on demand and draw them with their Unicode fallback font.
+
 ### Fixed
 
 - A parse tree holding a `prooftree` reads back from its own JSON: `rootAtTop`, left out
