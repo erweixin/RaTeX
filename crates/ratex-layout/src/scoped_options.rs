@@ -2,6 +2,7 @@
 //! not retain caches or have to initialize implementation-specific fields.
 use std::{cell::RefCell, collections::HashMap, ops::Deref, rc::Rc, sync::Arc};
 
+use ratex_font::FontId;
 use ratex_parser::ParseNode;
 use ratex_types::{color::Color, math_style::MathStyle};
 
@@ -17,8 +18,11 @@ pub(crate) struct DelimiterKey {
     explicit_size_multiplier: u64,
 }
 
+type Provider<'a> = RefCell<dyn FnMut(char) -> Option<FallbackGlyphMetrics> + 'a>;
+
 #[derive(Clone, Default)]
-pub(crate) struct ScopedOptions {
+pub(crate) struct ScopedOptions<'a> {
+    pub(crate) provider: Option<&'a Provider<'a>>,
     options: LayoutOptions,
     pub(crate) fallback_glyph_metrics: Option<Arc<HashMap<char, FallbackGlyphMetrics>>>,
     #[cfg(test)]
@@ -26,19 +30,25 @@ pub(crate) struct ScopedOptions {
     delimiters: Rc<RefCell<HashMap<DelimiterKey, f64>>>,
 }
 
-impl Deref for ScopedOptions {
+impl Deref for ScopedOptions<'_> {
     type Target = LayoutOptions;
     fn deref(&self) -> &Self::Target {
         &self.options
     }
 }
 
-impl ScopedOptions {
+impl ScopedOptions<'_> {
     pub(crate) fn new(options: LayoutOptions) -> Self {
         Self {
             options,
             ..Self::default()
         }
+    }
+
+    pub(crate) fn host_glyph(&self, ch: char, font: &mut FontId) -> Option<(f64, f64, f64)> {
+        let measured = self.provider?.borrow_mut()(ch)?;
+        *font = FontId::CjkRegular;
+        Some((measured.width, measured.height, measured.depth))
     }
 
     pub(crate) fn with_fallback_metrics(
@@ -86,9 +96,8 @@ impl ScopedOptions {
     ) -> DelimiterKey {
         // Content keys also work for temporary ASTs synthesized by HTML/text
         // and proof-tree layout; pointer keys could alias after those are freed.
-        // A scope containing its own middle resets the inherited height. The
-        // fallback metrics Arc is immutable and identical throughout this
-        // per-call cache, so neither serialize nor hash its potentially huge map.
+        // A scope containing its own middle resets the inherited height. Fallback
+        // measurements are stable for the lifetime of this per-call cache.
         // Keep this exhaustive so new public options require a cache-key decision.
         let LayoutOptions {
             style,
