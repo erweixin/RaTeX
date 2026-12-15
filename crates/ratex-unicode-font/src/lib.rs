@@ -303,10 +303,6 @@ fn load_unicode_fallback_font() -> Option<(FontData, u32)> {
     // 1. User-specified font via RATEX_UNICODE_FONT
     if let Ok(spec) = std::env::var("RATEX_UNICODE_FONT") {
         if let Some(font) = load_font_spec(&spec) {
-            eprintln!(
-                "[ratex-unicode-font] loaded from RATEX_UNICODE_FONT: {}",
-                spec
-            );
             return Some(font);
         }
     }
@@ -341,13 +337,12 @@ fn discover_system_font() -> Option<(FontData, u32)> {
 
     for &spec in candidates {
         if let Some(font) = load_font_spec(spec) {
-            eprintln!("[ratex-unicode-font] found via builtin path: {}", spec);
             return Some(font);
         }
     }
 
     // 2. Locale-aware prioritized candidates from system-fonts.
-    let (_locale, region, fonts) = find_for_system_locale(FontStyle::Sans);
+    let (_locale, _region, fonts) = find_for_system_locale(FontStyle::Sans);
     for found in fonts {
         let FoundFontSource::Path(path) = found.source else {
             continue;
@@ -364,10 +359,6 @@ fn discover_system_font() -> Option<(FontData, u32)> {
         };
 
         if let Some(font) = load_font_spec(&spec) {
-            eprintln!(
-                "[ratex-unicode-font] found via system-fonts: {} ({region:?})",
-                spec
-            );
             return Some(font);
         }
     }
