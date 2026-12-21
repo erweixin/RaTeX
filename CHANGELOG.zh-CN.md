@@ -18,6 +18,7 @@
 
 - 含 `prooftree` 的解析树可以从其自身的 JSON 反序列化：值为 false 时省略的 `rootAtTop`
   现按 false 读取，不再报错 ``missing field `rootAtTop` ``。
+- 修复负间距导致 `\href` 链接内容宽度为负时的排版崩溃。
 
 ## [0.1.16] - 2026-11-16
 

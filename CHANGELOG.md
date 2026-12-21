@@ -19,6 +19,8 @@ section.
 
 - A parse tree holding a `prooftree` reads back from its own JSON: `rootAtTop`, left out
   when false, now deserializes as false instead of failing with ``missing field `rootAtTop` ``.
+- Fixed a layout panic when negative spacing reduced the width of a
+  `\href` link below zero.
 
 ## [0.1.16] - 2026-11-16
 

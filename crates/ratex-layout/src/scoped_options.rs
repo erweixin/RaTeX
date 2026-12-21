@@ -2,7 +2,6 @@
 //! not retain caches or have to initialize implementation-specific fields.
 use std::{cell::RefCell, collections::HashMap, ops::Deref, rc::Rc, sync::Arc};
 
-use ratex_font::FontId;
 use ratex_parser::ParseNode;
 use ratex_types::{color::Color, math_style::MathStyle};
 
@@ -43,12 +42,6 @@ impl ScopedOptions<'_> {
             options,
             ..Self::default()
         }
-    }
-
-    pub(crate) fn host_glyph(&self, ch: char, font: &mut FontId) -> Option<(f64, f64, f64)> {
-        let measured = self.provider?.borrow_mut()(ch)?;
-        *font = FontId::CjkRegular;
-        Some((measured.width, measured.height, measured.depth))
     }
 
     pub(crate) fn with_fallback_metrics(
