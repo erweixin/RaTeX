@@ -10,12 +10,17 @@
 
 ## [Unreleased]
 
+### 新增
+
+- Rust 宿主可通过 `layout_with_fallback_provider` 按需测量缺失的符号，并使用自己的 Unicode 回退字体绘制。
+
 ### 修复
 
 - 数学模式中的中日文标点（`、。【】「」〜`）、带圈数字（`①`）、罗马数字（`Ⅱ`）和 `※`
   现回退到 CJK 字体并按 1em 宽度排版，不再以 `Main-Regular` 和 0.5em 宽度绘制而与后一个字形重叠。
 - 含 `prooftree` 的解析树可以从其自身的 JSON 反序列化：值为 false 时省略的 `rootAtTop`
   现按 false 读取，不再报错 ``missing field `rootAtTop` ``。
+- 修复负间距导致 `\href` 链接内容宽度为负时的排版崩溃。
 
 ## [0.1.16] - 2026-11-16
 

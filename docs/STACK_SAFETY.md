@@ -131,6 +131,21 @@ the host's rendering font; layout applies style and explicit-size scaling. The
 map is shared only for the duration of the call and is not a global setting.
 It neither loads fonts nor changes the renderer's font selection.
 
+For on-demand measurements, call
+`layout_with_fallback_provider(&ast, &options, |ch| ...)` and validate as above.
+The callback can borrow mutable host state. It returns base-size em metrics
+for a character the host can draw, or `None` to retain default behavior.
+Successful measurements select the existing `CJK-Regular` Unicode fallback
+face even for narrow or zero-width glyphs. A non-finite width, height, or
+depth counts as a miss. Both hits and misses are cached per character for
+this call only, including across repeated delimiter measurements.
+
+Layout tries the provider after checking the fonts that can draw the glyph
+and before borrowing size-font metrics for a missing symbol such as
+`\char"2211`. For `\left`, `\middle`, and `\right`, built-in delimiter glyphs and
+stacked constructions take precedence. A host-supplied delimiter uses its
+measured dimensions without extra stretching.
+
 FFI, WASM, GTK, and the PNG/SVG/PDF command-line tools perform this validation
 and propagate its errors before DisplayList conversion, serialization, or
 rendering. Their external signatures remain unchanged. Layout construction,
