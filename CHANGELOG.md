@@ -13,6 +13,9 @@ section.
 
 ### Fixed
 
+- Japanese/Chinese punctuation (`、。【】「」〜`), circled numbers (`①`), Roman numerals
+  (`Ⅱ`) and `※` inside math now fall back to the CJK font at 1em width instead of being
+  drawn with `Main-Regular` at 0.5em, which made them overlap the next glyph.
 - A parse tree holding a `prooftree` reads back from its own JSON: `rootAtTop`, left out
   when false, now deserializes as false instead of failing with ``missing field `rootAtTop` ``.
 
