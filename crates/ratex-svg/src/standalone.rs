@@ -2,6 +2,8 @@
 
 use std::cell::OnceCell;
 use std::collections::HashMap;
+use std::fmt::Write;
+use std::rc::Rc;
 
 use ab_glyph::{Font, FontRef, FontVec, OutlineCurve};
 use ratex_font::FontId;
@@ -117,7 +119,7 @@ pub(crate) fn build_font_refs(data: &ParsedFontSet) -> HashMap<FontId, SvgFontRe
 /// Vector path or color-emoji raster (`sbix` PNG as `data:image/png`), matching `ratex-render::render_glyph`.
 #[derive(Debug)]
 pub(crate) enum StandaloneGlyph {
-    Path(String),
+    Path(GlyphPath),
     Image {
         href: String,
         x: f32,
@@ -173,7 +175,7 @@ pub(crate) fn standalone_glyph(
     }
 
     if font_id == FontId::CjkRegular {
-        if let Some(d) = outline_to_d(
+        if let Some(d) = resolve_outline(
             px,
             py,
             glyph_em,
@@ -201,7 +203,7 @@ pub(crate) fn standalone_glyph(
     }
 
     if font_id == FontId::CjkFallback {
-        if let Some(d) = outline_to_d(
+        if let Some(d) = resolve_outline(
             px,
             py,
             glyph_em,
@@ -215,7 +217,7 @@ pub(crate) fn standalone_glyph(
         return try_emoji_raster_then_vector_svg(px, py, glyph_em, ch, font_cache, system_fonts);
     }
 
-    if let Some(d) = outline_to_d(
+    if let Some(d) = resolve_outline(
         px,
         py,
         glyph_em,
@@ -243,7 +245,7 @@ fn outline_char_with_entry(
     if glyph_id.0 == 0 {
         return None;
     }
-    outline_to_d(px, py, em, font_id, entry.source_id, &entry.font, glyph_id)
+    resolve_outline(px, py, em, font_id, entry.source_id, &entry.font, glyph_id)
         .map(StandaloneGlyph::Path)
 }
 
@@ -338,7 +340,7 @@ fn try_emoji_raster_or_vector_svg(
     if let Some(img) = try_emoji_png_data_url(px, py, em, ch) {
         return Some(img);
     }
-    outline_to_d(px, py, em, FontId::EmojiFallback, source_id, font, glyph_id)
+    resolve_outline(px, py, em, FontId::EmojiFallback, source_id, font, glyph_id)
         .map(StandaloneGlyph::Path)
 }
 fn try_system_unicode_fallback_svg(
@@ -354,7 +356,7 @@ fn try_system_unicode_fallback_svg(
         if let Some(fallback) = font_cache.get(&FontId::MainRegular) {
             let fid = fallback.font.glyph_id(ch);
             if fid.0 != 0 {
-                if let Some(d) = outline_to_d(
+                if let Some(d) = resolve_outline(
                     px,
                     py,
                     em,
@@ -392,29 +394,88 @@ fn try_system_unicode_fallback_svg(
         system_fonts,
     )
 }
-fn outline_to_d(
-    px: f32,
-    py: f32,
-    em: f32,
-    font_id: FontId,
-    source_id: OutlineSourceId,
-    font: &SvgFont<'_>,
-    glyph_id: ab_glyph::GlyphId,
-) -> Option<String> {
-    let mut d = String::with_capacity(256);
-    if outline_to_d_into(&mut d, px, py, em, font_id, source_id, font, glyph_id) {
-        Some(d)
-    } else {
-        None
+
+#[derive(Debug)]
+pub(crate) struct GlyphPath {
+    key: (FontId, OutlineSourceId, ab_glyph::GlyphId),
+    curves: std::sync::Arc<[OutlineCurve]>,
+    x: f32,
+    y: f32,
+    scale: f32,
+    definition: Option<Rc<str>>,
+}
+
+/// Assign shared glyph IDs and emit their definitions in display-list order.
+pub(crate) fn prepare_glyph_definitions(glyphs: &mut [Option<StandaloneGlyph>]) -> String {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+
+    const SIMPLE_OUTLINE_MAX_CURVES: usize = 9;
+    const SIMPLE_OUTLINE_MIN_USES: usize = 10;
+
+    let mut out = String::new();
+    let mut seen = HashMap::new();
+    let mut next_id = 0usize;
+    for glyph in glyphs.iter().flatten() {
+        let StandaloneGlyph::Path(path) = glyph else {
+            continue;
+        };
+        let (count, id) = seen.entry(path.key).or_insert((0, None));
+        *count += 1;
+        // For dashes and brackets, a definition plus two href attributes per
+        // use can outweigh the savings. Amortize these over more occurrences.
+        let min_uses = if path.curves.len() <= SIMPLE_OUTLINE_MAX_CURVES {
+            SIMPLE_OUTLINE_MIN_USES
+        } else {
+            2
+        };
+        if *count != min_uses {
+            continue;
+        }
+        if next_id == 0 {
+            out.push_str("<defs>");
+        }
+        let mut d = String::with_capacity(256);
+        write_outline(&mut d, &path.curves, 0.0, 0.0, 1.0);
+        // The ordinal keeps IDs unique within this SVG even if two paths hash alike.
+        let mut hash = DefaultHasher::new();
+        d.hash(&mut hash);
+        let name = format!("g{:x}-{next_id}", hash.finish());
+        let _ = write!(
+            out,
+            r#"<path id="{name}" d="{d}" fill-rule="nonzero" stroke="none"/>"#
+        );
+        *id = Some(Rc::from(name));
+        next_id += 1;
+    }
+    if next_id != 0 {
+        out.push_str("</defs>");
+        for glyph in glyphs.iter_mut().flatten() {
+            if let StandaloneGlyph::Path(path) = glyph {
+                path.definition = seen[&path.key].1.clone();
+            }
+        }
+    }
+    out
+}
+
+impl GlyphPath {
+    pub(crate) fn write_start(&self, out: &mut String) {
+        if let Some(id) = &self.definition {
+            // Round-trip the f32 scale, which can be much smaller than one.
+            let _ = write!(
+                out,
+                r##"<use href="#{id}" xlink:href="#{id}" transform="translate({} {}) scale({})""##,
+                self.x, self.y, self.scale
+            );
+        } else {
+            out.push_str(r#"<path d=""#);
+            write_outline(out, &self.curves, self.x, self.y, self.scale);
+            out.push_str(r#"" fill-rule="nonzero" stroke="none""#);
+        }
     }
 }
 
-/// Append the glyph outline as SVG path data to `out`, returning whether any
-/// command was written. Equivalent to the legacy `outline_to_d` (which trimmed
-/// the result and returned `None` for empty output).
-#[allow(clippy::too_many_arguments)]
-fn outline_to_d_into(
-    out: &mut String,
+fn resolve_outline(
     px: f32,
     py: f32,
     em: f32,
@@ -422,10 +483,11 @@ fn outline_to_d_into(
     source_id: OutlineSourceId,
     font: &SvgFont<'_>,
     glyph_id: ab_glyph::GlyphId,
-) -> bool {
-    let Some(curves) = font.cached_outline(font_id, source_id, glyph_id) else {
-        return false;
-    };
+) -> Option<GlyphPath> {
+    let curves = font.cached_outline(font_id, source_id, glyph_id)?;
+    if curves.is_empty() {
+        return None;
+    }
     let units_per_em = font.units_per_em().unwrap_or(1000.0);
     let mut scale = em / units_per_em;
 
@@ -440,100 +502,81 @@ fn outline_to_d_into(
         }
     }
 
-    let start_len = out.len();
-    let mut last_end: Option<(f32, f32)> = None;
+    Some(GlyphPath {
+        key: (font_id, source_id, glyph_id),
+        curves,
+        x: px,
+        y: py,
+        scale,
+        definition: None,
+    })
+}
 
-    for curve in curves.iter() {
-        let (start, end) = match curve {
-            OutlineCurve::Line(p0, p1) => {
-                let sx = px + p0.x * scale;
-                let sy = py - p0.y * scale;
-                let ex = px + p1.x * scale;
-                let ey = py - p1.y * scale;
-                ((sx, sy), (ex, ey))
+fn write_outline(out: &mut String, curves: &[OutlineCurve], px: f32, py: f32, scale: f32) {
+    let point = |out: &mut String, p: ab_glyph::Point| {
+        for n in [px + p.x * scale, py - p.y * scale] {
+            // Most coordinates in unscaled TrueType outlines are integers.
+            if n.fract() == 0.0 && n.abs() <= i16::MAX as f32 {
+                let _ = write!(out, "{}", n as i16);
+            } else {
+                crate::fmt_num_to(out, n as f64);
             }
-            OutlineCurve::Quad(p0, _, p2) => {
-                let sx = px + p0.x * scale;
-                let sy = py - p0.y * scale;
-                let ex = px + p2.x * scale;
-                let ey = py - p2.y * scale;
-                ((sx, sy), (ex, ey))
-            }
-            OutlineCurve::Cubic(p0, _, _, p3) => {
-                let sx = px + p0.x * scale;
-                let sy = py - p0.y * scale;
-                let ex = px + p3.x * scale;
-                let ey = py - p3.y * scale;
-                ((sx, sy), (ex, ey))
-            }
+            out.push(' ');
+        }
+    };
+    let mut last_end = None;
+    for curve in curves {
+        let (start, end) = match *curve {
+            OutlineCurve::Line(a, b)
+            | OutlineCurve::Quad(a, _, b)
+            | OutlineCurve::Cubic(a, _, _, b) => (a, b),
         };
-
-        let need_move = match last_end {
-            None => true,
-            Some((lx, ly)) => (lx - start.0).abs() > 0.01 || (ly - start.1).abs() > 0.01,
-        };
-
-        if need_move {
+        // Compare contour endpoints in font units, before placement or scaling.
+        if last_end != Some(start) {
             if last_end.is_some() {
-                out.push('Z');
-                out.push(' ');
+                out.push_str("Z ");
             }
             out.push('M');
-            crate::fmt_num_to(out, start.0 as f64);
-            out.push(' ');
-            crate::fmt_num_to(out, start.1 as f64);
-            out.push(' ');
+            point(out, start);
         }
-
-        match curve {
-            OutlineCurve::Line(_, p1) => {
-                out.push('L');
-                crate::fmt_num_to(out, (px + p1.x * scale) as f64);
-                out.push(' ');
-                crate::fmt_num_to(out, (py - p1.y * scale) as f64);
-                out.push(' ');
-            }
-            OutlineCurve::Quad(_, p1, p2) => {
+        match *curve {
+            OutlineCurve::Line(..) => out.push('L'),
+            OutlineCurve::Quad(_, control, _) => {
                 out.push('Q');
-                crate::fmt_num_to(out, (px + p1.x * scale) as f64);
-                out.push(' ');
-                crate::fmt_num_to(out, (py - p1.y * scale) as f64);
-                out.push(' ');
-                crate::fmt_num_to(out, (px + p2.x * scale) as f64);
-                out.push(' ');
-                crate::fmt_num_to(out, (py - p2.y * scale) as f64);
-                out.push(' ');
+                point(out, control);
             }
-            OutlineCurve::Cubic(_, p1, p2, p3) => {
+            OutlineCurve::Cubic(_, a, b, _) => {
                 out.push('C');
-                crate::fmt_num_to(out, (px + p1.x * scale) as f64);
-                out.push(' ');
-                crate::fmt_num_to(out, (py - p1.y * scale) as f64);
-                out.push(' ');
-                crate::fmt_num_to(out, (px + p2.x * scale) as f64);
-                out.push(' ');
-                crate::fmt_num_to(out, (py - p2.y * scale) as f64);
-                out.push(' ');
-                crate::fmt_num_to(out, (px + p3.x * scale) as f64);
-                out.push(' ');
-                crate::fmt_num_to(out, (py - p3.y * scale) as f64);
-                out.push(' ');
+                point(out, a);
+                point(out, b);
             }
         }
-
+        point(out, end);
         last_end = Some(end);
     }
-
     if last_end.is_some() {
         out.push('Z');
     }
+}
 
-    // `d.trim()`: no leading whitespace is ever written, so this is trim-end.
-    let bytes = out.as_bytes();
-    let mut end = out.len();
-    while end > start_len && bytes[end - 1].is_ascii_whitespace() {
-        end -= 1;
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ab_glyph::point;
+
+    #[test]
+    fn close_contours_remain_separate_at_small_scales() {
+        let curves = [
+            OutlineCurve::Line(point(0.0, 0.0), point(10.0, 0.0)),
+            OutlineCurve::Line(point(10.0, 0.0), point(0.0, 0.0)),
+            OutlineCurve::Line(point(1.0, 0.0), point(1.0, 10.0)),
+        ];
+        // One font unit becomes less than 0.01 user units at small sizes.
+        for scale in [1.0, 0.005] {
+            let mut d = String::new();
+            write_outline(&mut d, &curves, 0.0, 0.0, scale);
+            assert_eq!(d.matches('M').count(), 2, "{d}");
+            assert_eq!(d.matches('Z').count(), 2, "{d}");
+        }
     }
-    out.truncate(end);
-    end > start_len
 }

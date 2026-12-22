@@ -10,6 +10,9 @@
 //!
 //! **Self-contained SVG:** enable Cargo feature `standalone`, then set
 //! [`SvgOptions::embed_glyphs`] to output glyphs as `<path>` or `<image>` instead of `<text>`.
+//! Repeated outlines can be shared through `<defs>` and `<use>`. Both `href` and
+//! `xlink:href` reference the same local geometry for SVG 2 and SVG 1.1 readers.
+//! Short outlines stay inline until enough instances justify the extra markup.
 //! Without `embed-fonts`, this needs [`SvgOptions::font_dir`] pointing to KaTeX `.ttf` files.
 //! With `embed-fonts`, `font_dir` is ignored and glyph bytes come from the embedded
 //! `ratex-katex-fonts` crate. Color emoji prefer embedded PNG strikes and fall back to outline
@@ -89,11 +92,10 @@ pub fn render_to_svg_with_color_syntax(
     #[cfg(feature = "embed-fonts")]
     let load_fonts = opts.embed_glyphs;
 
-    // Pre-render standalone glyphs while the `ParsedFontSet` and its borrowed
-    // parsed/raw font references are alive, then drop them. The emitted paths/images
-    // are self-contained, so the body loop below does not need the font cache.
+    // Resolve glyphs while the borrowed fonts are alive. Shared outlines and
+    // bitmap data remain available after the font set is dropped.
     #[cfg(feature = "standalone")]
-    let prerendered_glyphs: Option<Vec<Option<standalone::StandaloneGlyph>>> = {
+    let mut prerendered_glyphs: Option<Vec<Option<standalone::StandaloneGlyph>>> = {
         if load_fonts {
             if let Ok(fonts) =
                 ratex_font_loader::load_fonts_for_items_parsed(&opts.font_dir, &list.items)
@@ -145,6 +147,13 @@ pub fn render_to_svg_with_color_syntax(
     let vb_w = list.width * em + 2.0 * pad;
     let vb_h = total_h * em + 2.0 * pad;
 
+    #[cfg(feature = "standalone")]
+    let definitions = prerendered_glyphs
+        .as_deref_mut()
+        .map(standalone::prepare_glyph_definitions)
+        .unwrap_or_default();
+    #[cfg(not(feature = "standalone"))]
+    let definitions = String::new();
     let mut body = String::new();
     for (item_idx, item) in list.items.iter().enumerate() {
         #[cfg(not(feature = "standalone"))]
@@ -203,12 +212,16 @@ pub fn render_to_svg_with_color_syntax(
         }
     }
 
-    wrap_svg(vb_w, vb_h, &body)
+    wrap_svg(vb_w, vb_h, &definitions, &body)
 }
 
-fn wrap_svg(vb_w: f64, vb_h: f64, body: &str) -> String {
-    let mut out = String::with_capacity(body.len() + 96);
-    out.push_str(r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 "#);
+fn wrap_svg(vb_w: f64, vb_h: f64, definitions: &str, body: &str) -> String {
+    let mut out = String::with_capacity(definitions.len() + body.len() + 160);
+    out.push_str(r#"<svg xmlns="http://www.w3.org/2000/svg""#);
+    if !definitions.is_empty() {
+        out.push_str(r#" xmlns:xlink="http://www.w3.org/1999/xlink""#);
+    }
+    out.push_str(r#" viewBox="0 0 "#);
     fmt_num_to(&mut out, vb_w);
     out.push(' ');
     fmt_num_to(&mut out, vb_h);
@@ -217,6 +230,7 @@ fn wrap_svg(vb_w: f64, vb_h: f64, body: &str) -> String {
     out.push_str(r#"pt" height=""#);
     fmt_num_to(&mut out, vb_h);
     out.push_str("pt\">");
+    out.push_str(definitions);
     out.push_str(body);
     out.push_str("</svg>");
     out
@@ -366,13 +380,13 @@ fn emit_glyph_standalone(
     if opts.embed_glyphs {
         if let Some(glyph) = prerendered {
             match glyph {
-                standalone::StandaloneGlyph::Path(d) => {
-                    use std::fmt::Write;
-                    let _ = write!(out, r#"<path d="{d}" fill=""#);
+                standalone::StandaloneGlyph::Path(path) => {
+                    path.write_start(out);
+                    out.push_str(r#" fill=""#);
                     color_to_svg_into(out, g.color, color_syntax);
                     out.push('"');
                     color_opacity_attr_into(out, g.color, "fill-opacity", color_syntax);
-                    let _ = write!(out, r#" fill-rule="nonzero" stroke="none"/>"#);
+                    out.push_str("/>");
                     return;
                 }
                 standalone::StandaloneGlyph::Image { href, x, y, w, h } => {

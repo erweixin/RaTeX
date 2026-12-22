@@ -243,7 +243,10 @@ crates/ratex-svg/
 | `standalone` | Embed glyph outlines as `<path>` using `ab_glyph` (requires KaTeX TTF files). Produces self-contained SVGs with no external font dependency. |
 | `cli` | Enables the `render-svg` binary (implies `standalone` + pulls in `ratex-layout` / `ratex-parser`). |
 
-**`SvgOptions` fields:** `font_size` (em units, default 40.0), `padding` (default 10.0), `stroke_width` (default 1.5), `embed_glyphs` (use `<path>` outlines), `font_dir` (KaTeX TTF directory for standalone mode). `render_to_svg` retains the default `rgba(...)` paint syntax. Use `render_to_svg_with_color_syntax(..., SvgColorSyntax::Rgb)` (or pass `render-svg --office-compatible-colors`) to emit `rgb(...)` plus opacity attributes instead.
+**`SvgOptions` fields:** `font_size` (em units, default 40.0), `padding` (default 10.0), `stroke_width` (default 1.5), `embed_glyphs` (emit single-use outlines as `<path>`, share repeated outlines via `<defs>` and `<use>` with matching `href` and `xlink:href` references, and embed bitmap emoji as `<image>`), `font_dir` (KaTeX TTF directory for standalone mode). Short outlines such as dashes and brackets stay inline for small repeat counts to limit markup overhead. `render_to_svg` retains the default `rgba(...)` paint syntax. Use `render_to_svg_with_color_syntax(..., SvgColorSyntax::Rgb)` (or pass `render-svg --office-compatible-colors`) to emit `rgb(...)` plus opacity attributes instead.
+
+Inline SVGs share the HTML document’s ID space. Repeated exports may reuse
+glyph IDs. Use separate `<img>` elements when formulas need independent styling or editing.
 
 ---
 
