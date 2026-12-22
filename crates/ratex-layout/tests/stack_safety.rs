@@ -87,6 +87,12 @@ fn prooftree_left_label_payload(payload_depth: usize) -> String {
 
 fn assert_pipeline_ok(input: &str) {
     let ast = parse(input).unwrap_or_else(|error| panic!("failed to parse bounded input: {error}"));
+    let display = ratex_layout::layout_display(&ast, &LayoutOptions::default());
+    display.validate().unwrap();
+    to_display_list(&display.body);
+    for tag in &display.tags {
+        to_display_list(&tag.layout);
+    }
     let layout = layout(&ast, &LayoutOptions::default());
     validate_layout(&layout).unwrap();
     let expected = serde_json::to_value(to_display_list(&layout)).unwrap();
