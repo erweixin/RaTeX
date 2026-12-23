@@ -1,3 +1,4 @@
+use ratex_layout::layout_box::BoxContent;
 use ratex_layout::{
     layout, layout_display, layout_display_with_fallback_provider, to_display_list,
     validate_layout, DisplayLayout, LayoutBox, LayoutOptions,
@@ -34,6 +35,20 @@ fn trailing_tags_keep_text_style_and_leave_punctuation_in_the_body() {
         assert_eq!(glyphs(&result.tags[0].layout), expected);
         assert_eq!(result.tags[0].baseline, 0.0);
     }
+}
+
+#[test]
+fn detached_array_tags_leave_one_empty_slot_per_row() {
+    let result = display(r"\begin{align}x&=1\\y&=2\notag\\z&=3\tag{B}\end{align}");
+    let BoxContent::Array {
+        cells, row_tags, ..
+    } = &result.body.content
+    else {
+        panic!("expected an array body");
+    };
+    assert_eq!(row_tags.len(), cells.len());
+    assert!(row_tags.iter().all(Option::is_none));
+    assert!(result.tags.iter().map(|tag| tag.row).eq([0, 2]));
 }
 
 #[test]

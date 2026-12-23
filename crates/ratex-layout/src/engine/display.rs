@@ -101,9 +101,9 @@ fn display(input: &[ParseNode], original: LayoutOptions) -> DisplayLayout {
             } = &mut body.content
             {
                 let mut y = -*offset;
-                for (row, tag) in std::mem::take(row_tags).into_iter().enumerate() {
+                for (row, tag) in row_tags.iter_mut().enumerate() {
                     y += row_heights[row];
-                    if let Some(layout) = tag {
+                    if let Some(layout) = tag.take() {
                         tags.push(EquationTag {
                             row,
                             baseline: y * scale,
