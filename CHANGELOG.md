@@ -13,6 +13,7 @@ section.
 
 ### Added
 
+- Support LaTeX2e `\mbox{...}` horizontal text box command in math and text modes (renders at `\textstyle` size with text-mode spacing and font reset, including inside subscripts/superscripts and `cases`).
 - Rust hosts can use `layout_with_fallback_provider` to measure missing symbols on demand and draw them with their Unicode fallback font.
 
 ### Fixed

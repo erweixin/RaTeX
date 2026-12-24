@@ -1637,6 +1637,53 @@ mod recursion_limit {
         assert!(parse(&format!(r"\href{{{deep_body}}}{{x}}")).is_ok());
         assert!(parse(&format!(r"\htmlStyle{{{deep_body}}}{{x}}")).is_ok());
     }
+
+    #[test]
+    fn mbox_parses_in_math_text_cases_and_subscripts() {
+        use crate::parse_node::ParseNode;
+
+        let ast = parse(r"\mbox{otherwise}").unwrap();
+        assert_eq!(ast.len(), 1);
+        assert!(matches!(
+            &ast[0],
+            ParseNode::Styling {
+                style: crate::parse_node::StyleStr::Text,
+                body,
+                ..
+            } if matches!(body.as_slice(), [ParseNode::HBox { .. }])
+        ));
+
+        for expr in [
+            r"\begin{cases} x & \mbox{if } x > 0 \\ 0 & \mbox{otherwise} \end{cases}",
+            r"\mbox{if $x^2 > 0$}",
+            r"\text{a \mbox{b} c}",
+            r"\mbox x",
+            r"x_\mbox{max}",
+        ] {
+            let parsed = parse(expr).unwrap_or_else(|e| panic!("{expr}: {e}"));
+            let json = serde_json::to_string(&parsed).unwrap();
+            let roundtrip: Vec<ParseNode> = serde_json::from_str(&json).unwrap();
+            assert_eq!(
+                serde_json::to_value(&roundtrip).unwrap(),
+                serde_json::to_value(&parsed).unwrap(),
+                "JSON round-trip for {expr}"
+            );
+        }
+    }
+
+    #[test]
+    fn nested_mbox_uses_the_shared_depth_budget() {
+        let nested_mbox = |depth: usize| {
+            let mut body = "x".to_string();
+            for _ in 0..depth {
+                body = format!(r"\mbox{{{body}}}");
+            }
+            body
+        };
+        assert!(parse(&nested_mbox(15)).is_ok());
+        assert_recursion_limit_err(&nested_mbox(17));
+        assert_recursion_limit_err(&nested_mbox(300));
+    }
 }
 
 #[cfg(test)]
