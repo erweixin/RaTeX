@@ -12,6 +12,7 @@
 
 ### 新增
 
+- 支持数学与文本模式中的 LaTeX2e `\mbox{...}` 水平文本框命令（按 `\textstyle` 字号与文本模式排版并重置外围数学字体，支持上下标及 `cases` 环境）。
 - Rust 宿主可通过 `layout_with_fallback_provider` 按需测量缺失的符号，并使用自己的 Unicode 回退字体绘制。
 
 ### 修复
