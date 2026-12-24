@@ -735,6 +735,33 @@ mod error_handling {
     fn undefined_command() {
         assert!(parse("\\nonexistentcommand").is_err());
     }
+
+    #[test]
+    fn newcommand_optional_argument_default_is_rejected() {
+        // KaTeX does not support `[n][default]`; the `[` must not become the body.
+        for input in [
+            r"\newcommand{\foo}[1][x]{#1^2}\foo+\foo[y]",
+            r"\newcommand\foo[2] [x]{#1+#2}\foo{y}z",
+            r"\renewcommand{\frac}[1][x]{#1}\frac{y}",
+            r"\providecommand{\foo}[1][]{#1}\foo{y}",
+        ] {
+            let err = parse(input).unwrap_err();
+            assert!(
+                err.message.contains("Optional argument defaults"),
+                "{input}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn newcommand_body_may_start_with_bracket() {
+        let ast = parse(r"\newcommand{\foo}[1]{[#1]}\foo{y}").unwrap();
+        assert_eq!(ast.len(), 3);
+        assert_eq!(ast[1].symbol_text(), Some("y"));
+        let ast = parse(r"\newcommand{\foo}[1]{#1^2}\foo{y}").unwrap();
+        assert_eq!(ast.len(), 1);
+        assert_eq!(ast[0].type_name(), "supsub");
+    }
 }
 
 #[cfg(test)]

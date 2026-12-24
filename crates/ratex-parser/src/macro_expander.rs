@@ -1421,6 +1421,15 @@ fn handle_newcommand(
         if close.text != "]" {
             return Err(ParseError::msg("Expected ] in \\newcommand"));
         }
+        // KaTeX does not support LaTeX's `[n][default]` form. Reject it rather
+        // than taking the `[` as the body and leaving the rest in the output.
+        me.consume_spaces();
+        if me.future().text == "[" {
+            return Err(ParseError::new(
+                "Optional argument defaults are not supported in \\newcommand",
+                Some(me.future()),
+            ));
+        }
     }
 
     let body_arg = me.consume_arg(None)?;
