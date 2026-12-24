@@ -156,7 +156,10 @@ pub fn validate_layout(root: &LayoutBox) -> Result<(), String> {
 }
 
 fn output_cost(root: &LayoutBox) -> Result<usize, String> {
-    let mut pending = vec![root];
+    combined_cost(vec![root])
+}
+
+pub(crate) fn combined_cost(mut pending: Vec<&LayoutBox>) -> Result<usize, String> {
     let mut cost = 0usize;
     while let Some(box_) = pending.pop() {
         cost = cost.saturating_add(own_cost(box_)?);

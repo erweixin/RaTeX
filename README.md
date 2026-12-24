@@ -325,6 +325,8 @@ RaTeX follows KaTeX-style layout for numbered display environments.
 
 Document-level options such as `\leqno` and cross-reference counters are not modeled; numbering starts from `(1)` within the parse of each formula string.
 
+Rust hosts can call `ratex_layout::layout_display` or `layout_display_with_fallback_provider` to center the body independently of a trailing `\tag` or the row tags of a single outer display environment. Call `DisplayLayout::validate()` once before converting the body and tags individually with `to_display_list`. For a body baseline at `y`, place each tag baseline at `y + tag.baseline` in em (positive downwards). The host chooses the column width and collision policy, so the same layout can be reused across resizes. The existing `layout` entry point keeps compact placement.
+
 ---
 
 ## Acknowledgements

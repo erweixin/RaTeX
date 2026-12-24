@@ -33,6 +33,11 @@ fn style_str_to_math_style(style: &StyleStr) -> MathStyle {
     }
 }
 
+mod display;
+pub use display::{
+    layout_display, layout_display_with_fallback_provider, DisplayLayout, EquationTag,
+};
+
 /// Main entry point: lay out a list of ParseNodes into a LayoutBox.
 pub fn layout(nodes: &[ParseNode], options: &PublicLayoutOptions) -> LayoutBox {
     layout_expression(nodes, &LayoutOptions::new(options.clone()), true)
@@ -94,8 +99,18 @@ pub fn layout_with_fallback_metrics(
 pub fn layout_with_fallback_provider(
     nodes: &[ParseNode],
     options: &PublicLayoutOptions,
-    mut measure: impl FnMut(char) -> Option<FallbackGlyphMetrics>,
+    measure: impl FnMut(char) -> Option<FallbackGlyphMetrics>,
 ) -> LayoutBox {
+    with_provider(options, measure, |scoped| {
+        layout_expression(nodes, scoped, true)
+    })
+}
+
+fn with_provider<T>(
+    options: &PublicLayoutOptions,
+    mut measure: impl FnMut(char) -> Option<FallbackGlyphMetrics>,
+    run: impl FnOnce(&LayoutOptions) -> T,
+) -> T {
     use std::cell::RefCell;
 
     let mut cache = HashMap::new();
@@ -107,7 +122,7 @@ pub fn layout_with_fallback_provider(
     });
     let mut scoped = LayoutOptions::new(options.clone());
     scoped.provider = Some(&provider);
-    layout_expression(nodes, &scoped, true)
+    run(&scoped)
 }
 
 /// KaTeX `binLeftCanceller` / `binRightCanceller` (TeXbook p.442–446, Rules 5–6).
@@ -413,20 +428,7 @@ fn layout_node(node: &ParseNode, options: &LayoutOptions) -> LayoutBox {
             let ratio = new_style.size_multiplier() / options.style.size_multiplier();
             let new_opts = options.with_style(new_style);
             let inner = layout_expression(body, &new_opts, true);
-            if (ratio - 1.0).abs() < 0.001 {
-                inner
-            } else {
-                LayoutBox {
-                    width: inner.width * ratio,
-                    height: inner.height * ratio,
-                    depth: inner.depth * ratio,
-                    content: BoxContent::Scaled {
-                        body: Box::new(inner),
-                        child_scale: ratio,
-                    },
-                    color: options.color,
-                }
-            }
+            scaled(inner, ratio, options.color)
         }
 
         ParseNode::Accent {
@@ -3494,6 +3496,15 @@ fn layout_array(
 // ============================================================================
 
 fn layout_sizing(size: u8, body: &[ParseNode], options: &LayoutOptions) -> LayoutBox {
+    let (inner_opts, ratio) = sizing_options(size, options);
+    scaled(
+        layout_expression(body, &inner_opts, true),
+        ratio,
+        options.color,
+    )
+}
+
+fn sizing_options<'a>(size: u8, options: &LayoutOptions<'a>) -> (LayoutOptions<'a>, f64) {
     // KaTeX sizing: size 1-11, maps to multipliers
     let multiplier = match size {
         1 => 0.5,
@@ -3517,8 +3528,10 @@ fn layout_sizing(size: u8, body: &[ParseNode], options: &LayoutOptions) -> Layou
     let inner_opts = options
         .with_style(options.style.text())
         .with_explicit_size_multiplier(multiplier);
-    let inner = layout_expression(body, &inner_opts, true);
-    let ratio = multiplier / current_multiplier;
+    (inner_opts, multiplier / current_multiplier)
+}
+
+fn scaled(inner: LayoutBox, ratio: f64, color: Color) -> LayoutBox {
     if (ratio - 1.0).abs() < 0.001 {
         inner
     } else {
@@ -3530,7 +3543,7 @@ fn layout_sizing(size: u8, body: &[ParseNode], options: &LayoutOptions) -> Layou
                 body: Box::new(inner),
                 child_scale: ratio,
             },
-            color: options.color,
+            color,
         }
     }
 }
