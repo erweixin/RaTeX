@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 
 use crate::environments::{EnvContext, ENVIRONMENTS};
-use crate::error::{ParseError, ParseResult};
+use crate::error::{ParseError, ParseResult, RecoveryKind};
 use crate::functions::{define_function_full, ArgType, FunctionContext, FunctionSpec};
 use crate::parse_node::ParseNode;
 
@@ -69,14 +69,42 @@ fn handle_begin_end(
     _opt_args: Vec<Option<ParseNode>>,
 ) -> ParseResult<ParseNode> {
     let name_group = &args[0];
-    let env_name = extract_env_name(name_group)?;
+    let env_name = match extract_env_name(name_group) {
+        Ok(name) => name,
+        Err(e) => {
+            let loc = ctx.token.as_ref().map(|t| t.loc.clone());
+            ctx.parser
+                .tolerate(RecoveryKind::UnclosedEnvironment, e, loc.as_ref())?;
+            return Ok(ctx.parser.error_literal(&ctx.func_name, loc));
+        }
+    };
 
     if ctx.func_name == "\\begin" {
         // Allow all registered environments to parse; display vs inline is a layout concern.
         // (KaTeX rejects align/equation in inline $...$; we parse them and let layout decide.)
-        let env = ENVIRONMENTS
-            .get(env_name.as_str())
-            .ok_or_else(|| ParseError::msg(format!("No such environment: {}", env_name)))?;
+        let env = match ENVIRONMENTS.get(env_name.as_str()) {
+            Some(env) => env,
+            None => {
+                let loc = ctx.token.as_ref().map(|t| t.loc.clone());
+                let is_placeholder = env_name == "?" || env_name == "\\square";
+                let kind = if is_placeholder {
+                    RecoveryKind::UnclosedEnvironment
+                } else {
+                    RecoveryKind::UnknownCommand
+                };
+                ctx.parser.tolerate(
+                    kind,
+                    ParseError::msg(format!("No such environment: {}", env_name)),
+                    loc.as_ref(),
+                )?;
+                let literal = if is_placeholder {
+                    "\\begin".to_string()
+                } else {
+                    format!("\\begin{{{}}}", env_name)
+                };
+                return Ok(ctx.parser.error_literal(&literal, loc));
+            }
+        };
 
         // Parse environment arguments if any
         let mut env_args = Vec::new();
@@ -101,23 +129,35 @@ fn handle_begin_end(
 
         let result = (env.handler)(&mut env_ctx, env_args, Vec::new())?;
 
-        // Expect \end
-        ctx.parser.expect("\\end", false)?;
+        // Expect \end, without consuming it yet so parse_function handles \end{name}
+        if let Err(e) = ctx.parser.expect("\\end", false) {
+            ctx.parser
+                .tolerate(RecoveryKind::UnclosedEnvironment, e, None)?;
+            return Ok(result);
+        }
 
-        // Parse \end{name} as a function call
+        let next_loc = ctx.parser.fetch_ref()?.loc.clone();
         let end_node = ctx.parser.parse_function(None, None)?;
-        let end_name = match &end_node {
-            Some(ParseNode::Environment { name, .. }) => name.clone(),
-            _ => {
-                return Err(ParseError::msg("Expected \\end after environment body"));
+        match &end_node {
+            Some(ParseNode::Environment { name: end_name, .. }) => {
+                if *end_name != env_name {
+                    ctx.parser.tolerate(
+                        RecoveryKind::TableStructure,
+                        ParseError::msg(format!(
+                            "Mismatch: \\begin{{{}}} matched by \\end{{{}}}",
+                            env_name, end_name
+                        )),
+                        Some(&next_loc),
+                    )?;
+                }
             }
-        };
-
-        if end_name != env_name {
-            return Err(ParseError::msg(format!(
-                "Mismatch: \\begin{{{}}} matched by \\end{{{}}}",
-                env_name, end_name
-            )));
+            _ => {
+                ctx.parser.tolerate(
+                    RecoveryKind::UnclosedEnvironment,
+                    ParseError::msg("Expected \\end after environment body"),
+                    Some(&next_loc),
+                )?;
+            }
         }
 
         Ok(result)
@@ -137,8 +177,14 @@ fn handle_hline(
     _args: Vec<ParseNode>,
     _opt_args: Vec<Option<ParseNode>>,
 ) -> ParseResult<ParseNode> {
-    Err(ParseError::msg(format!(
-        "{} valid only within array environment",
-        ctx.func_name
-    )))
+    let loc = ctx.token.as_ref().map(|t| t.loc.clone());
+    ctx.parser.tolerate(
+        RecoveryKind::TableStructure,
+        ParseError::msg(format!(
+            "{} valid only within array environment",
+            ctx.func_name
+        )),
+        loc.as_ref(),
+    )?;
+    Ok(ctx.parser.error_literal(&ctx.func_name, loc))
 }

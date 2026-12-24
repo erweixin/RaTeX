@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use crate::error::{ParseError, ParseResult};
+use crate::error::{ParseError, ParseResult, RecoveryKind};
 use crate::functions::{define_function_full, ArgType, FunctionContext, FunctionSpec};
 use crate::parse_node::ParseNode;
 
@@ -104,7 +104,7 @@ fn handle_delimsizing(
     args: Vec<ParseNode>,
     _opt_args: Vec<Option<ParseNode>>,
 ) -> ParseResult<ParseNode> {
-    let delim = check_delimiter(&args[0], &ctx.func_name)?;
+    let delim = check_delimiter(ctx, &args[0])?;
     let info = delim_info(&ctx.func_name).unwrap();
 
     Ok(ParseNode::DelimSizing {
@@ -116,21 +116,23 @@ fn handle_delimsizing(
     })
 }
 
-fn check_delimiter(node: &ParseNode, func_name: &str) -> ParseResult<String> {
-    if let Some(text) = node.symbol_text() {
-        if is_valid_delimiter(text) {
-            return Ok(text.to_string());
-        }
-        return Err(ParseError::msg(format!(
-            "Invalid delimiter '{}' after '{}'",
-            text, func_name
-        )));
-    }
-    Err(ParseError::msg(format!(
-        "Invalid delimiter type '{}' after '{}'",
-        node.type_name(),
-        func_name
-    )))
+fn check_delimiter(ctx: &mut FunctionContext, node: &ParseNode) -> ParseResult<String> {
+    let msg = match node.symbol_text() {
+        Some(text) if is_valid_delimiter(text) => return Ok(text.to_string()),
+        Some(text) => format!("Invalid delimiter '{}' after '{}'", text, ctx.func_name),
+        None => format!(
+            "Invalid delimiter type '{}' after '{}'",
+            node.type_name(),
+            ctx.func_name
+        ),
+    };
+    let loc = ctx.token.as_ref().map(|t| t.loc.clone());
+    ctx.parser.tolerate(
+        RecoveryKind::MissingArgument,
+        ParseError::msg(msg),
+        loc.as_ref(),
+    )?;
+    Ok(".".to_string())
 }
 
 fn is_valid_delimiter(text: &str) -> bool {
