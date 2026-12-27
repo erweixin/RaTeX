@@ -4358,16 +4358,26 @@ fn layout_with_font(node: &ParseNode, font_id: FontId, options: &LayoutOptions) 
         ParseNode::MathOrd { text, mode, .. }
         | ParseNode::TextOrd { text, mode, .. }
         | ParseNode::Atom { text, mode, .. } => {
-            if let Some(fitted) =
-                layout_symbol_from_render_spec(text, *mode, options, Some(font_id))
-            {
-                return fitted;
-            }
             let ch = resolve_symbol_char(text, *mode);
             let char_code = ch as u32;
             let metric_cp = ratex_font::font_and_metric_for_mathematical_alphanumeric(char_code)
                 .map(|(_, m)| m)
                 .unwrap_or(char_code);
+            // As in KaTeX, \boldsymbol is bold italic only for variables; digits, relations,
+            // \nabla and the like are upright bold.
+            let font_id = if font_id == FontId::MathBoldItalic
+                && !(matches!(node, ParseNode::MathOrd { .. })
+                    && get_char_metrics(font_id, metric_cp).is_some())
+            {
+                FontId::MainBold
+            } else {
+                font_id
+            };
+            if let Some(fitted) =
+                layout_symbol_from_render_spec(text, *mode, options, Some(font_id))
+            {
+                return fitted;
+            }
             if let Some(m) = get_char_metrics(font_id, metric_cp) {
                 LayoutBox {
                     // Text mode: no italic correction (it's a typographic hint for math sub/sup).

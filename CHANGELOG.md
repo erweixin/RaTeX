@@ -17,6 +17,8 @@ section.
 
 ### Fixed
 
+- `\boldsymbol` and `\bm` now draw digits, operators, relations and symbols such as `\nabla`
+  in `Main-Bold`, as KaTeX does. Most stayed regular, and digits were bold italic.
 - Japanese/Chinese punctuation (`、。【】「」〜`), circled numbers (`①`), Roman numerals
   (`Ⅱ`) and `※` inside math now fall back to the CJK font at 1em width instead of being
   drawn with `Main-Regular` at 0.5em, which made them overlap the next glyph.
