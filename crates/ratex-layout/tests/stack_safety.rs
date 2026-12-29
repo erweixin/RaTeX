@@ -124,6 +124,7 @@ fn run_small_stack_cases() {
     let over_limit_cases = [
         ("group-33", nested("{", "}", 33)),
         ("sqrt-33", nested(r"\sqrt{", "}", 33)),
+        ("mbox-32", nested(r"\mbox{", "}", 32)),
         ("slashed-33", nested(r"\slashed{", "}", 33)),
         ("centernot-33", nested(r"\centernot{", "}", 33)),
         ("frac-33", nested_fraction(33)),
@@ -141,6 +142,7 @@ fn run_small_stack_cases() {
     let adversarial_cases = [
         ("group-300", nested("{", "}", 300)),
         ("sqrt-300", nested(r"\sqrt{", "}", 300)),
+        ("mbox-300", nested(r"\mbox{", "}", 300)),
         ("slashed-300", nested(r"\slashed{", "}", 300)),
         ("centernot-300", nested(r"\centernot{", "}", 300)),
         ("frac-300", nested_fraction(300)),
@@ -206,6 +208,7 @@ fn run_boundary_cases() {
     let boundary_cases = [
         ("group", nested("{", "}", 32)),
         ("sqrt", nested(r"\sqrt{", "}", 32)),
+        ("mbox", nested(r"\mbox{", "}", 31)),
         ("slashed", nested(r"\slashed{", "}", 32)),
         ("centernot", nested(r"\centernot{", "}", 32)),
         ("frac", nested_fraction(32)),
@@ -221,6 +224,7 @@ fn run_boundary_cases() {
     let accents_31 = "\u{301}".repeat(31);
     assert_pipeline_ok(&format!("x{accents_32}"));
     assert_pipeline_ok(&format!(r"\text{{x{accents_31}}}"));
+    assert_pipeline_ok(&format!(r"\textbf{{{}}}", nested(r"\mbox{", "}", 31)));
 
     assert_pipeline_ok(&unary_prooftree(31));
     assert_pipeline_ok(&tag_with_braced_body(31));

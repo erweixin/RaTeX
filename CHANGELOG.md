@@ -13,11 +13,16 @@ section.
 
 ### Added
 
-- Support LaTeX2e `\mbox{...}` horizontal text box command in math and text modes (renders at `\textstyle` size with text-mode spacing and font reset, including inside subscripts/superscripts and `cases`).
+- Added LaTeX2e `\mbox{...}`. In math it uses the normal text font and size, even in
+  subscripts and superscripts. In text it keeps the surrounding font and size.
+  Remove any `\newcommand{\mbox}...` workaround to avoid a redefinition error.
 - Rust hosts can use `layout_with_fallback_provider` to measure missing symbols on demand and draw them with their Unicode fallback font.
 
 ### Fixed
 
+- `\hbox` inside styled text now inherits the surrounding text font.
+- Unicode mathematical letters and digits such as `𝔸` and `𝟷` keep their own
+  typefaces inside font commands, preventing missing glyphs in rendered output.
 - Japanese/Chinese punctuation (`、。【】「」〜`), circled numbers (`①`), Roman numerals
   (`Ⅱ`) and `※` inside math now fall back to the CJK font at 1em width instead of being
   drawn with `Main-Regular` at 0.5em, which made them overlap the next glyph.
