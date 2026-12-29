@@ -524,6 +524,20 @@ mod accents_and_fonts {
     }
 
     #[test]
+    fn html_mathml_macros_are_unbraced_arguments() {
+        for (unbraced, braced) in [
+            (r"v_\imath", r"v_{\imath}"),
+            (r"x^\jmath", r"x^{\jmath}"),
+            (r"R^\neq", r"R^{\neq}"),
+            (r"\sqrt\imath", r"\sqrt{\imath}"),
+        ] {
+            assert!(parse(braced).is_ok(), "{braced}");
+            assert!(parse(unbraced).is_ok(), "{unbraced}");
+        }
+        assert!(parse(r"v_\hat{x}").is_err());
+    }
+
+    #[test]
     fn widehat_accent() {
         let ast = parse("\\widehat{ABC}").unwrap();
         assert_eq!(ast.len(), 1);
@@ -1588,6 +1602,7 @@ mod recursion_limit {
     #[test]
     fn unbraced_structural_arguments_are_bounded() {
         assert!(parse(&unbraced_sqrt(4_200)).is_err());
+        assert!(parse(&r"\html@mathml".repeat(4_200)).is_err());
 
         // A `\tag` argument is text, where `\tag` is not allowed (as in KaTeX),
         // so a `\tag\tag...` chain stops at its second link without recursing.

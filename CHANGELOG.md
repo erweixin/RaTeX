@@ -17,6 +17,8 @@ section.
 
 ### Fixed
 
+- `\imath`, `\jmath`, `\neq`, `\notin`, `\coloneqq` and other macros built on
+  `\html@mathml` work as a script or `\sqrt` argument without braces, as in KaTeX (`v_\imath`).
 - Japanese/Chinese punctuation (`、。【】「」〜`), circled numbers (`①`), Roman numerals
   (`Ⅱ`) and `※` inside math now fall back to the CJK font at 1em width instead of being
   drawn with `Main-Regular` at 0.5em, which made them overlap the next glyph.
