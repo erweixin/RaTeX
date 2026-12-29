@@ -2070,6 +2070,16 @@ mod glyph_mask_cache_tests {
     }
 
     #[test]
+    fn styled_mbox_draws_each_mathematical_letter() {
+        // A mismatched font can still give the glyph a width but draw no ink.
+        for ch in ['𝔸', '𝑥', '𝒜', '𝟷'] {
+            let pixmap = render(&format!(r"\textbf{{\mbox{{{ch}}}}}"));
+            let (left, _, right, _) = ink_bbox(&pixmap);
+            assert!(left < right, "missing glyph for {ch}");
+        }
+    }
+
+    #[test]
     fn cached_glyph_at_second_position_is_not_misplaced() {
         // Repeated rendering reuses each position's mask while keeping both
         // identical glyphs at their respective positions.

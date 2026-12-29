@@ -4323,7 +4323,13 @@ fn layout_font(font: &str, body: &ParseNode, options: &LayoutOptions) -> LayoutB
 
 fn layout_with_font(node: &ParseNode, font_id: FontId, options: &LayoutOptions) -> LayoutBox {
     match node {
-        ParseNode::OrdGroup { body, .. } => {
+        // A box opened in text inherits the text font. Math boxes start fresh.
+        ParseNode::OrdGroup { body, .. }
+        | ParseNode::HBox {
+            mode: Mode::Text,
+            body,
+            ..
+        } => {
             let children = body
                 .iter()
                 .map(|node| layout_with_font(node, font_id, options))
@@ -4365,9 +4371,17 @@ fn layout_with_font(node: &ParseNode, font_id: FontId, options: &LayoutOptions) 
             }
             let ch = resolve_symbol_char(text, *mode);
             let char_code = ch as u32;
-            let metric_cp = ratex_font::font_and_metric_for_mathematical_alphanumeric(char_code)
-                .map(|(_, m)| m)
-                .unwrap_or(char_code);
+            // Keep mathematical letters paired with their font. The symbol
+            // table already resolved ℝ to 'R', so check the original symbol.
+            let (font_id, metric_cp) = if ch.is_ascii_uppercase()
+                && !text.is_ascii()
+                && select_font(text, ch, *mode, options) == FontId::AmsRegular
+            {
+                (FontId::AmsRegular, char_code)
+            } else {
+                ratex_font::font_and_metric_for_mathematical_alphanumeric(char_code)
+                    .unwrap_or((font_id, char_code))
+            };
             if let Some(m) = get_char_metrics(font_id, metric_cp) {
                 LayoutBox {
                     // Text mode: no italic correction (it's a typographic hint for math sub/sup).
