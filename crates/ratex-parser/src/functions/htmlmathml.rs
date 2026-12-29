@@ -12,7 +12,7 @@ pub fn register(map: &mut HashMap<&'static str, FunctionSpec>) {
         2,
         0,
         None,
-        false,
+        true, // allowed_in_argument
         true,
         true,
         false,

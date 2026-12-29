@@ -16,6 +16,8 @@
 
 ### 修复
 
+- `\imath`、`\jmath`、`\neq`、`\notin`、`\coloneqq` 等基于 `\html@mathml` 的宏
+  可不加花括号直接作为上下标或 `\sqrt` 的参数，与 KaTeX 一致（`v_\imath`）。
 - 数学模式中的中日文标点（`、。【】「」〜`）、带圈数字（`①`）、罗马数字（`Ⅱ`）和 `※`
   现回退到 CJK 字体并按 1em 宽度排版，不再以 `Main-Regular` 和 0.5em 宽度绘制而与后一个字形重叠。
 - 含 `prooftree` 的解析树可以从其自身的 JSON 反序列化：值为 false 时省略的 `rootAtTop`
