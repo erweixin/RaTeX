@@ -266,6 +266,8 @@ printf '%s\n' '\text{你好世界}' | ./target/release/render-pdf --output-dir .
 
 All three renderers (PNG, SVG, PDF) use the same discovery crate (`ratex-unicode-font`), so once a font is found the output is consistent across all formats. For variable fonts, RaTeX prefers the Regular `wght=400` instance when that axis is available so outline extraction, metrics, and PDF subsetting stay aligned. For PNG and standalone SVG, glyph outlines are embedded as paths. For PDF, the detected CJK glyphs are subsetted and embedded as a CIDFontType2 font.
 
+For PNG output, a visible character that no available font maps is shown as a small crossed box in the text color. For example, if `𝟙` is missing, set `RATEX_UNICODE_FONT` to a math font that includes U+1D7D9 to render the actual digit.
+
 ### Browser (WASM)
 
 ```bash
