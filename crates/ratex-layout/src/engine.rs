@@ -4717,25 +4717,8 @@ fn node_math_class(node: &ParseNode) -> Option<MathClass> {
                 return Some(MathClass::Op);
             }
             ParseNode::OrdGroup { .. } => return Some(MathClass::Ord),
-            // KaTeX genfrac.js: with delimiters (e.g. \binom) → mord; without
-            // (e.g. \frac) → minner.
-            ParseNode::GenFrac {
-                left_delim,
-                right_delim,
-                ..
-            } => {
-                let has_delim = left_delim
-                    .as_ref()
-                    .is_some_and(|d| !d.is_empty() && d != ".")
-                    || right_delim
-                        .as_ref()
-                        .is_some_and(|d| !d.is_empty() && d != ".");
-                return Some(if has_delim {
-                    MathClass::Ord
-                } else {
-                    MathClass::Inner
-                });
-            }
+            // KaTeX genfrac.ts builds every fraction as mord, delimited or not.
+            ParseNode::GenFrac { .. } => return Some(MathClass::Ord),
             ParseNode::Sqrt { .. } => return Some(MathClass::Ord),
             ParseNode::SupSub { base, .. } => {
                 if let Some(base) = base {
