@@ -20,6 +20,8 @@ section.
 
 ### Fixed
 
+- `\frac` and other fractions without delimiters no longer get an extra thin space next
+  to digits, letters, parentheses and commas, matching KaTeX (#212).
 - `\hbox` inside styled text now inherits the surrounding text font.
 - Unicode mathematical letters and digits such as `𝔸` and `𝟷` keep their own
   typefaces inside font commands, preventing missing glyphs in rendered output.
