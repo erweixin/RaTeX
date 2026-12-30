@@ -253,13 +253,28 @@ fn build_font_refs(data: &ParsedFontSet) -> HashMap<FontId, RendererFontRef<'_>>
     refs
 }
 
+// A mapped character can have an empty outline. Try later fallback faces,
+// but only mark a character missing if no face has a mapping for it.
+struct GlyphLookup {
+    scalar: char,
+    mapped: bool,
+}
+
+impl GlyphLookup {
+    fn lookup(&mut self, font: &(impl Font + ?Sized)) -> ab_glyph::GlyphId {
+        let id = font.glyph_id(self.scalar);
+        self.mapped |= id.0 != 0;
+        id
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_char_with_entry(
     pixmap: &mut Pixmap,
     px: f32,
     py: f32,
     font_id: FontId,
-    ch: char,
+    ch: &mut GlyphLookup,
     color: &Color,
     em: f32,
     entry: &RendererFontRef<'_>,
@@ -296,7 +311,7 @@ fn render_char_with_system_fallback(
     px: f32,
     py: f32,
     font_id: FontId,
-    ch: char,
+    ch: &mut GlyphLookup,
     color: &Color,
     em: f32,
     font_cache: &HashMap<FontId, RendererFontRef<'_>>,
@@ -328,13 +343,13 @@ fn render_char_with_font<F: RendererFontOps + ?Sized>(
     px: f32,
     py: f32,
     font_id: FontId,
-    ch: char,
+    ch: &mut GlyphLookup,
     color: &Color,
     em: f32,
     font: &F,
     source_id: OutlineSourceId,
 ) -> bool {
-    let glyph_id = font.glyph_id(ch);
+    let glyph_id = ch.lookup(font);
     glyph_id.0 != 0
         && render_glyph_with_font(
             pixmap,
@@ -457,7 +472,7 @@ fn try_system_unicode_fallback(
     pixmap: &mut Pixmap,
     px: f32,
     py: f32,
-    ch: char,
+    ch: &mut GlyphLookup,
     color: &Color,
     em: f32,
     font_cache: &HashMap<FontId, RendererFontRef<'_>>,
@@ -509,16 +524,16 @@ fn try_emoji_vector_then_bitmap(
     pixmap: &mut Pixmap,
     px: f32,
     py: f32,
-    ch: char,
+    ch: &mut GlyphLookup,
     color: &Color,
     em: f32,
     font_cache: &HashMap<FontId, RendererFontRef<'_>>,
     system_fonts: &SystemFontResolver,
 ) -> Result<bool, String> {
-    if !ratex_unicode_font::is_emoji_candidate(ch) {
+    if !ratex_unicode_font::is_emoji_candidate(ch.scalar) {
         return Ok(false);
     }
-    if try_blit_emoji_raster_fallback(pixmap, px, py, em, ch, color) {
+    if try_blit_emoji_raster_fallback(pixmap, px, py, em, ch.scalar, color) {
         return Ok(true);
     }
     render_char_with_system_fallback(
@@ -598,11 +613,14 @@ fn render_glyph_from_font<F: RendererFontOps + ?Sized>(
     font: &F,
     source_id: OutlineSourceId,
 ) -> Result<(), String> {
-    let ch = ratex_font::katex_ttf_glyph_char(font_id, char_code);
-    let glyph_id = font.glyph_id(ch);
+    let ch = &mut GlyphLookup {
+        scalar: ratex_font::katex_ttf_glyph_char(font_id, char_code),
+        mapped: false,
+    };
+    let glyph_id = ch.lookup(font);
 
     if glyph_id.0 == 0 {
-        let _ = try_system_unicode_fallback(
+        let drawn = try_system_unicode_fallback(
             pixmap,
             px,
             py,
@@ -613,11 +631,14 @@ fn render_glyph_from_font<F: RendererFontOps + ?Sized>(
             system_fonts,
             false,
         )?;
+        if !drawn && !ch.mapped {
+            render_missing_glyph(pixmap, px, py, em, ch.scalar, color);
+        }
         return Ok(());
     }
 
     if font_id == FontId::EmojiFallback {
-        if try_blit_emoji_raster_fallback(pixmap, px, py, em, ch, color) {
+        if try_blit_emoji_raster_fallback(pixmap, px, py, em, ch.scalar, color) {
             return Ok(());
         }
         let _ = render_glyph_with_font(
@@ -722,6 +743,38 @@ fn render_glyph_from_font<F: RendererFontOps + ?Sized>(
         skip_main,
     )?;
     Ok(())
+}
+
+fn render_missing_glyph(pixmap: &mut Pixmap, x: f32, y: f32, em: f32, ch: char, color: &Color) {
+    // Keep whitespace, controls, Unicode default-ignorable code points and
+    // the blank braille pattern invisible even if they have no cmap entry.
+    if ch.is_whitespace()
+        || ch.is_control()
+        || matches!(ch as u32,
+            0x00AD | 0x034F | 0x061C | 0x115F..=0x1160 | 0x17B4..=0x17B5 |
+            0x180B..=0x180F | 0x200B..=0x200F | 0x202A..=0x202E | 0x2060..=0x206F |
+            0x2800 | 0x3164 | 0xFE00..=0xFE0F | 0xFEFF | 0xFFA0 | 0xFFF0..=0xFFF8 |
+            0x1BCA0..=0x1BCA3 | 0x1D173..=0x1D17A | 0xE0000..=0xE0FFF
+        )
+    {
+        return;
+    }
+
+    // Keep the marker narrower than a square operator and within the
+    // default fallback metrics (0.5em by x-height).
+    use ratex_types::path_command::PathCommand::{Close, LineTo, MoveTo};
+    let marker = [
+        MoveTo { x: 0.12, y: -0.39 },
+        LineTo { x: 0.38, y: -0.39 },
+        LineTo { x: 0.38, y: -0.03 },
+        LineTo { x: 0.12, y: -0.03 },
+        Close,
+        MoveTo { x: 0.12, y: -0.39 },
+        LineTo { x: 0.38, y: -0.03 },
+        MoveTo { x: 0.38, y: -0.39 },
+        LineTo { x: 0.12, y: -0.03 },
+    ];
+    render_path(pixmap, x, y, &marker, false, color, em, 0.035 * em);
 }
 
 struct FontGlyph<'a, F: ?Sized> {
@@ -1654,18 +1707,8 @@ fn encode_png(pixmap: &Pixmap) -> Result<Vec<u8>, String> {
 mod raw_font_error_tests {
     use super::*;
 
-    #[test]
-    fn malformed_fallback_is_lazy_but_its_error_is_not_discarded() {
-        let valid = std::fs::read(
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("../../fonts/KaTeX_Main-Regular.ttf"),
-        )
-        .unwrap();
-        let fonts = ratex_font_loader::FontSet::from(HashMap::from([
-            (FontId::MathItalic, valid),
-            (FontId::MainRegular, vec![0; 1024]),
-        ]));
-        let refs: HashMap<_, _> = fonts
+    fn raw_font_refs(fonts: &ratex_font_loader::FontSet) -> HashMap<FontId, RendererFontRef<'_>> {
+        fonts
             .iter_with_source()
             .map(|(id, bytes, source_id)| {
                 (
@@ -1680,7 +1723,77 @@ mod raw_font_error_tests {
                     },
                 )
             })
-            .collect();
+            .collect()
+    }
+
+    #[test]
+    fn missing_glyph_is_visible_only_after_all_faces_miss() {
+        // Pin both fallback faces so the result doesn't depend on installed fonts.
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fonts");
+        let main = std::fs::read(dir.join("KaTeX_Main-Regular.ttf")).unwrap();
+        let ams = std::fs::read(dir.join("KaTeX_AMS-Regular.ttf")).unwrap();
+        let fonts = ratex_font_loader::FontSet::from(HashMap::from([
+            (FontId::MainRegular, main.clone()),
+            (FontId::CjkRegular, main),
+            (FontId::CjkFallback, ams),
+        ]));
+        let refs = raw_font_refs(&fonts);
+        let system_fonts = SystemFontResolver::new();
+        let render = |font, ch: char| {
+            let mut pixmap = Pixmap::new(48, 48).unwrap();
+            render_glyph(
+                &mut pixmap,
+                2.0,
+                38.0,
+                font,
+                ch as u32,
+                &Color::new(1.0, 0.0, 0.0, 0.5),
+                &refs,
+                &system_fonts,
+                40.0,
+            )
+            .unwrap();
+            pixmap
+        };
+        // The last fallback contains the square. Use its actual outline.
+        let square = render(FontId::CjkFallback, '□');
+        assert!(square.pixels().iter().any(|p| p.alpha() > 0));
+        assert_eq!(render(FontId::MainRegular, '□').data(), square.data());
+        for ch in [
+            ' ',
+            '\u{a0}',
+            '\u{200b}',
+            '\u{200d}',
+            '\u{2061}',
+            '\u{2800}',
+            '\u{fe0f}',
+            '\u{e0100}',
+        ] {
+            let blank = render(FontId::MainRegular, ch);
+            assert!(blank.pixels().iter().all(|p| p.alpha() == 0), "{ch:?}");
+        }
+        for ch in ['𝟘', '𝟙', '𝟚'] {
+            let missing = render(FontId::MainRegular, ch);
+            let pixels = missing.pixels();
+            assert!(pixels.iter().any(|p| p.alpha() > 0), "missing {ch}");
+            assert!(pixels
+                .iter()
+                .all(|p| p.red() == p.alpha() && p.alpha() <= 128));
+        }
+    }
+
+    #[test]
+    fn malformed_fallback_is_lazy_but_its_error_is_not_discarded() {
+        let valid = std::fs::read(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../fonts/KaTeX_Main-Regular.ttf"),
+        )
+        .unwrap();
+        let fonts = ratex_font_loader::FontSet::from(HashMap::from([
+            (FontId::MathItalic, valid),
+            (FontId::MainRegular, vec![0; 1024]),
+        ]));
+        let refs = raw_font_refs(&fonts);
         let mut pixmap = Pixmap::new(100, 100).unwrap();
         let system_fonts = SystemFontResolver::new();
         render_glyph(
