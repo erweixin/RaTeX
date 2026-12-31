@@ -9,6 +9,7 @@ mod data;
 mod engine;
 mod error;
 mod json;
+mod lazy_regex;
 mod patterns;
 mod resources;
 mod texify;

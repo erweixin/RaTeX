@@ -5,21 +5,18 @@ use crate::mhchem::buffer::Buffer;
 use crate::mhchem::engine;
 use crate::mhchem::error::{MhchemError, MhchemResult};
 use crate::mhchem::json::ActionSpec;
+use crate::mhchem::lazy_regex::LazyRegex;
 use crate::mhchem::patterns::{match_pattern, MatchToken};
 use crate::mhchem::RuntimeCtx;
 use regex::Regex;
 use serde_json::Value;
 use std::borrow::Cow;
-use std::sync::LazyLock;
 
-static RE_DIGITS_ONLY: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[0-9]+$").unwrap());
-static RE_CELSIUS_C: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\u{00B0}C|\^oC|\^\{o\}C").unwrap());
-static RE_CELSIUS_F: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\u{00B0}F|\^oF|\^\{o\}F").unwrap());
-static RE_HALF: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^([0-9]+|\$[a-z]\$|[a-z])\/([0-9]+)(\$[a-z]\$|[a-z])?$").unwrap()
-});
+static RE_DIGITS_ONLY: LazyRegex<Regex> = LazyRegex::new(r"^[0-9]+$");
+static RE_CELSIUS_C: LazyRegex<Regex> = LazyRegex::new(r"\u{00B0}C|\^oC|\^\{o\}C");
+static RE_CELSIUS_F: LazyRegex<Regex> = LazyRegex::new(r"\u{00B0}F|\^oF|\^\{o\}F");
+static RE_HALF: LazyRegex<Regex> =
+    LazyRegex::new(r"^([0-9]+|\$[a-z]\$|[a-z])\/([0-9]+)(\$[a-z]\$|[a-z])?$");
 
 pub fn apply(
     ctx: &RuntimeCtx,
