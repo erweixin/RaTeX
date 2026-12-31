@@ -3,9 +3,9 @@
 use crate::expansion_budget::ExpansionBudget;
 use crate::mhchem::data::MhchemData;
 use crate::mhchem::error::{MhchemError, MhchemResult};
+use crate::mhchem::lazy_regex::LazyRegex;
 use fancy_regex::Regex;
 use std::borrow::Cow;
-use std::sync::LazyLock;
 
 #[derive(Clone, Debug)]
 pub enum MatchToken<'a> {
@@ -171,42 +171,27 @@ fn regex_match_token<'a>(re: &Regex, input: &'a str) -> Option<(MatchToken<'a>, 
     Some((MatchToken::S(Cow::Borrowed(m0.as_str())), end))
 }
 
-static RE_AGG_OPEN: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^\([a-z]{1,3}(?=[\),])").unwrap());
-static RE_CMD_BRACE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\\[a-zA-Z]+\{").unwrap());
-static RE_BEFORE_BRACE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^(?=\{)").unwrap());
-static RE_NEG_POW: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r"^(\+\-|\+\/\-|\+|\-|\\pm\s?)?([0-9]+(?:[,.][0-9]+)?|[0-9]*(?:\.[0-9]+)?)\^([+\-]?[0-9]+|\{[+\-]?[0-9]+\})",
-    ).unwrap()
-});
-static RE_SCI: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r"^(\+\-|\+\/\-|\+|\-|\\pm\s?)?([0-9]+(?:[,.][0-9]+)?|[0-9]*(?:\.[0-9]+))?(\((?:[0-9]+(?:[,.][0-9]+)?|[0-9]*(?:\.[0-9]+))\))?(?:([eE]|\s*(\*|x|\\times|\u{00D7})\s*10\^)([+\-]?[0-9]+|\{[+\-]?[0-9]+\}))?",
-    ).unwrap()
-});
-static RE_SOA_REMAINDER: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^($|[\s,;\)\]\}])").unwrap());
-static RE_SOA_ALT: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^(?:\((?:\\ca\s?)?\$[amothc]\$\))").unwrap());
-static RE_AMOUNT_MAIN: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r"^(?:(?:(?:\([+\-]?[0-9]+\/[0-9]+\)|[+\-]?(?:[0-9]+|\$[a-z]\$|[a-z])\/[0-9]+|[+\-]?[0-9]+[.,][0-9]+|[+\-]?\.[0-9]+|[+\-]?[0-9]+)(?:[a-z](?=\s*[A-Z]))?)|[+\-]?[a-z](?=\s*[A-Z])|\+(?!\s))",
-    ).unwrap()
-});
-static RE_AMOUNT_DOLLAR: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r"^\$(?:\(?[+\-]?(?:[0-9]*[a-z]?[+\-])?[0-9]*[a-z](?:[+\-][0-9]*[a-z]?)?\)?|\+|-)\$$",
-    )
-    .unwrap()
-});
-static RE_FORMULA_PAREN_ONLY: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^\([a-z]+\)$").unwrap());
-static RE_FORMULA_MAIN: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r"^(?:[a-z]|(?:[0-9\ \+\-\,\.\(\)]+[a-z])+[0-9\ \+\-\,\.\(\)]*|(?:[a-z][0-9\ \+\-\,\.\(\)]+)+[a-z]?)",
-    ).unwrap()
-});
+static RE_AGG_OPEN: LazyRegex<Regex> = LazyRegex::new(r"^\([a-z]{1,3}(?=[\),])");
+static RE_CMD_BRACE: LazyRegex<Regex> = LazyRegex::new(r"^\\[a-zA-Z]+\{");
+static RE_BEFORE_BRACE: LazyRegex<Regex> = LazyRegex::new(r"^(?=\{)");
+static RE_NEG_POW: LazyRegex<Regex> = LazyRegex::new(
+    r"^(\+\-|\+\/\-|\+|\-|\\pm\s?)?([0-9]+(?:[,.][0-9]+)?|[0-9]*(?:\.[0-9]+)?)\^([+\-]?[0-9]+|\{[+\-]?[0-9]+\})",
+);
+static RE_SCI: LazyRegex<Regex> = LazyRegex::new(
+    r"^(\+\-|\+\/\-|\+|\-|\\pm\s?)?([0-9]+(?:[,.][0-9]+)?|[0-9]*(?:\.[0-9]+))?(\((?:[0-9]+(?:[,.][0-9]+)?|[0-9]*(?:\.[0-9]+))\))?(?:([eE]|\s*(\*|x|\\times|\u{00D7})\s*10\^)([+\-]?[0-9]+|\{[+\-]?[0-9]+\}))?",
+);
+static RE_SOA_REMAINDER: LazyRegex<Regex> = LazyRegex::new(r"^($|[\s,;\)\]\}])");
+static RE_SOA_ALT: LazyRegex<Regex> = LazyRegex::new(r"^(?:\((?:\\ca\s?)?\$[amothc]\$\))");
+static RE_AMOUNT_MAIN: LazyRegex<Regex> = LazyRegex::new(
+    r"^(?:(?:(?:\([+\-]?[0-9]+\/[0-9]+\)|[+\-]?(?:[0-9]+|\$[a-z]\$|[a-z])\/[0-9]+|[+\-]?[0-9]+[.,][0-9]+|[+\-]?\.[0-9]+|[+\-]?[0-9]+)(?:[a-z](?=\s*[A-Z]))?)|[+\-]?[a-z](?=\s*[A-Z])|\+(?!\s))",
+);
+static RE_AMOUNT_DOLLAR: LazyRegex<Regex> = LazyRegex::new(
+    r"^\$(?:\(?[+\-]?(?:[0-9]*[a-z]?[+\-])?[0-9]*[a-z](?:[+\-][0-9]*[a-z]?)?\)?|\+|-)\$$",
+);
+static RE_FORMULA_PAREN_ONLY: LazyRegex<Regex> = LazyRegex::new(r"^\([a-z]+\)$");
+static RE_FORMULA_MAIN: LazyRegex<Regex> = LazyRegex::new(
+    r"^(?:[a-z]|(?:[0-9\ \+\-\,\.\(\)]+[a-z])+[0-9\ \+\-\,\.\(\)]*|(?:[a-z][0-9\ \+\-\,\.\(\)]+)+[a-z]?)",
+);
 
 fn pattern_neg_pow<'a>(
     input: &'a str,

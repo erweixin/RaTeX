@@ -30,6 +30,8 @@ section.
   when false, now deserializes as false instead of failing with ``missing field `rootAtTop` ``.
 - Fixed a layout panic when negative spacing reduced the width of a
   `\href` link below zero.
+- Apple apps that link RaTeX statically but use no formula no longer carry the regex engines
+  behind `\ce` and `\pu`: the linker can now drop them.
 
 ## [0.1.16] - 2026-11-16
 
