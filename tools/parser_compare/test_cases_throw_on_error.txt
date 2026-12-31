@@ -1,0 +1,102 @@
+# Differential test corpus for --no-throw-on-error (KaTeX 0.16.x vs RaTeX).
+# Lines starting with '#' and blank lines are skipped by compare_parsers.py.
+#
+# Group 1 (25 cases): Undefined control sequences handled in-AST by KaTeX's
+# Parser.formatUnsupportedCmd (color + text nodes). Both KaTeX and RaTeX must
+# emit structurally identical ASTs.
+
+\unknown
+a + \fr + b
+\frac{\foo}{2}
+\frac{1}{\barfoo}
+\text{hello \foobar world}
+\textbf{bold \unktextcmd here}
+\begin{matrix} 1 & \baz \\ \qux & 4 \end{matrix}
+x^{\alpha + \unkcmd}
+x_\myundef
+x^\myundef_2
+\notdefined_{i=1}^{n}
+\sqrt{\notacommand + 1}
+\sqrt[3]{\unkradicand}
+\left( \unknownA + \unknownB \right)
+\mathrm{\unkrm + x}
+\mathbf{\unkbf}
+\color{blue}{\unkcolored + 1}
+\textcolor{red}{\unktextcolor}
+\overset{\unktop}{=}
+\underset{\unkbot}{\sum} x_i
+\binom{n}{\unkk}
+\overline{\unkbar} + \underline{\unkline}
+\begin{cases} \unkcaseA & x > 0 \\ 0 & \text{if \unkcaseB} \end{cases}
+\begin{aligned} y &= \unkrhsA + 1 \\ z &= \unkrhsB \end{aligned}
+\def\mywrap#1{\frac{#1}{\unkinmacro}}\mywrap{x}
+
+# Group 2 (55 cases): Live-typing & syntax/mode/environment errors where
+# vanilla KaTeX Parser.parse() still throws ParseError even with
+# throwOnError: false, while RaTeX --no-throw-on-error recovers a valid AST.
+
+# --- Live-typing incomplete commands & missing arguments ---
+\frac{1}{
+\frac{1
+\frac{1}
+\frac
+\sqrt{x
+\sqrt[3
+\sqrt[3]
+\sqrt
+\binom{n}
+\overset{?}
+\textcolor{red}
+\hat
+\mathbf
+\operatorname
+
+# --- Unclosed & unmatched braces / groups ---
+{x + y
+\frac{a + {b}{c}
+a + } + b
+x + y}
+}
+\begingroup x + y
+x + \endgroup + y
+{a + b \endgroup
+
+# --- Incomplete & invalid superscripts / subscripts / limit controls ---
+x^
+x_
+\frac{x^}{2}
+\frac{x_}{2}
+x^2^3
+x_1_2
+x'^2^3
+x\limits_1
+
+# --- Unclosed, unmatched & invalid delimiters ---
+\left(\frac{a}{b}
+\left(
+\left
+x + \right)
+\left? x \right)
+x \middle| y
+\big
+
+# --- Incomplete, mismatched & malformed environments / tables ---
+\begin{aligned} a &= 1 \\ b &=
+\begin{pmatrix} 1 & 2 \\ 3 &
+\begin{cases} x & y
+\begin{array} 1 & 2 \\ 3 & 4
+\begin{array}{z} 1 & 2 \end{array}
+\begin{split} a & b & c \end{split}
+\begin{matrix} a & b \end{pmatrix}
+x + \end{matrix}
+a & b
+\begin{prooftree} \AxiomC{A}
+\begin{CD} A @
+
+# --- Mode switches, infix ambiguity, invalid colors & sizes ---
+\text{hello \bar world}
+\text{$x}
+a \over b \over c
+\textcolor{#xyz}{x}
+\kern 1
+\rule{1em}{bad}

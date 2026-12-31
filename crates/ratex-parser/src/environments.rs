@@ -1,14 +1,15 @@
 use std::collections::HashMap;
 
-use ratex_lexer::token::Token;
+use ratex_lexer::token::{SourceLocation, Token};
 
-use crate::error::{ParseError, ParseResult};
+use crate::error::{ParseError, ParseResult, RecoveryKind};
 use crate::macro_expander::MacroDefinition;
 use crate::parse_node::{
     AlignSpec, AlignType, ArrayTag, Measurement, Mode, ParseNode, ProofBranch, ProofLineStyle,
     StyleStr,
 };
 use crate::parser::Parser;
+use crate::recovery::{ends_array_body_tolerant, ends_matrix_align_opt, ends_prooftree_tolerant};
 use crate::stack_safety::parse_nodes_logical_depth;
 
 // ── Environment registry ─────────────────────────────────────────────────
@@ -70,6 +71,7 @@ pub struct ArrayConfig {
 /// Returns `Auto(true)` when the row is eligible for auto-numbering.
 /// The `auto_number` parameter controls the default when no marker is found.
 fn extract_trailing_tag_from_last_cell(
+    parser: &mut Parser,
     row: &mut [ParseNode],
     auto_number: bool,
 ) -> ParseResult<ArrayTag> {
@@ -113,51 +115,47 @@ fn extract_trailing_tag_from_last_cell(
         .map(|(i, _)| i)
         .collect();
 
-    // Can't have both \\tag and \\nonumber in the same row
-    if !tag_indices.is_empty() && !nonumber_indices.is_empty() {
-        return Err(ParseError::msg(
-            "Cannot use both \\tag and \\nonumber in the same row",
-        ));
+    let validation_err = if !tag_indices.is_empty() && !nonumber_indices.is_empty() {
+        Some("Cannot use both \\tag and \\nonumber in the same row")
+    } else if tag_indices.len() > 1 {
+        Some("Multiple \\tag in a row")
+    } else if tag_indices.len() == 1 && tag_indices[0] != obody.len() - 1 {
+        Some("\\tag must appear at the end of the row after the equation body")
+    } else if nonumber_indices.len() > 1 {
+        Some("Multiple \\nonumber in a row")
+    } else if nonumber_indices.len() == 1 && nonumber_indices[0] != obody.len() - 1 {
+        Some("\\nonumber must appear at the end of the row")
+    } else {
+        None
+    };
+
+    if let Some(msg) = validation_err {
+        parser.tolerate(RecoveryKind::MisplacedModifier, ParseError::msg(msg), None)?;
     }
 
-    // Handle \\tag
-    if !tag_indices.is_empty() {
-        if tag_indices.len() > 1 {
-            return Err(ParseError::msg("Multiple \\tag in a row"));
-        }
-        let idx = tag_indices[0];
-        if idx != obody.len() - 1 {
-            return Err(ParseError::msg(
-                "\\tag must appear at the end of the row after the equation body",
-            ));
-        }
+    let result = if matches!(obody.last(), Some(ParseNode::Tag { .. })) {
         match obody.pop() {
-            Some(ParseNode::Tag { tag, .. }) => {
-                if tag.is_empty() {
-                    Ok(ArrayTag::Auto(false))
-                } else {
-                    Ok(ArrayTag::Explicit(tag))
-                }
-            }
-            _ => Ok(default_tag),
+            Some(ParseNode::Tag { tag, .. }) if !tag.is_empty() => ArrayTag::Explicit(tag),
+            _ => ArrayTag::Auto(false),
         }
-    } else if !nonumber_indices.is_empty() {
-        // Handle \\nonumber / \\notag
-        if nonumber_indices.len() > 1 {
-            return Err(ParseError::msg("Multiple \\nonumber in a row"));
-        }
-        let idx = nonumber_indices[0];
-        if idx != obody.len() - 1 {
-            return Err(ParseError::msg(
-                "\\nonumber must appear at the end of the row",
-            ));
-        }
-        obody.pop(); // discard the NoNumber node
-        Ok(ArrayTag::Auto(false))
+    } else if matches!(obody.last(), Some(ParseNode::NoNumber { .. })) {
+        obody.pop();
+        ArrayTag::Auto(false)
     } else {
-        // Neither \\tag nor \\nonumber
-        Ok(default_tag)
+        default_tag
+    };
+
+    if validation_err.is_some() {
+        for node in obody.iter_mut() {
+            if matches!(node, ParseNode::Tag { .. }) {
+                *node = parser.error_literal("\\tag", None);
+            } else if matches!(node, ParseNode::NoNumber { .. }) {
+                *node = parser.error_literal("\\nonumber", None);
+            }
+        }
     }
+
+    Ok(result)
 }
 
 fn get_hlines(parser: &mut Parser) -> ParseResult<Vec<bool>> {
@@ -184,6 +182,16 @@ fn d_cell_style(env_name: &str) -> Option<StyleStr> {
         Some(StyleStr::Display)
     } else {
         Some(StyleStr::Text)
+    }
+}
+
+fn append_to_cell(cell: &mut ParseNode, nodes: impl IntoIterator<Item = ParseNode>) {
+    let inner = match cell {
+        ParseNode::Styling { body, .. } => body.first_mut(),
+        other => Some(other),
+    };
+    if let Some(ParseNode::OrdGroup { body, .. }) = inner {
+        body.extend(nodes);
     }
 }
 
@@ -226,6 +234,7 @@ pub fn parse_array(
     let mut row_tags: Vec<ArrayTag> = Vec::new();
     let mut row_gaps: Vec<Option<Measurement>> = Vec::new();
     let mut hlines_before_row: Vec<Vec<bool>> = Vec::new();
+    let mut appending_to_last_cell = false;
 
     hlines_before_row.push(get_hlines(parser)?);
 
@@ -235,55 +244,69 @@ pub fn parse_array(
         parser.gullet.end_group();
         parser.gullet.begin_group();
 
-        let mut cell = ParseNode::OrdGroup {
-            mode: parser.mode,
-            body: cell_body,
-            semisimple: None,
-            loc: None,
-        };
-
-        if let Some(s) = style {
-            cell = ParseNode::Styling {
+        if appending_to_last_cell {
+            if let Some(last_cell) = row.last_mut() {
+                append_to_cell(last_cell, cell_body);
+            }
+        } else {
+            let mut cell = ParseNode::OrdGroup {
                 mode: parser.mode,
-                style: s,
-                body: vec![cell],
+                body: cell_body,
+                semisimple: None,
                 loc: None,
             };
+
+            if let Some(s) = style {
+                cell = ParseNode::Styling {
+                    mode: parser.mode,
+                    style: s,
+                    body: vec![cell],
+                    loc: None,
+                };
+            }
+
+            row.push(cell);
         }
 
-        row.push(cell.clone());
-        let next = parser.fetch()?.text.clone();
+        let next_tok = parser.fetch()?;
+        let next = next_tok.text.clone();
 
         if next == "&" {
             if let Some(max) = config.max_num_cols {
                 if row.len() >= max {
-                    return Err(ParseError::msg("Too many tab characters: &"));
+                    parser.tolerate(
+                        RecoveryKind::TableStructure,
+                        ParseError::msg("Too many tab characters: &"),
+                        Some(&next_tok.loc),
+                    )?;
+                    parser.consume();
+                    let amp_node = parser.error_literal("&", Some(next_tok.loc));
+                    if let Some(last_cell) = row.last_mut() {
+                        append_to_cell(last_cell, std::iter::once(amp_node));
+                    }
+                    appending_to_last_cell = true;
+                    continue;
                 }
             }
             parser.consume();
-        } else if next == "\\end" {
-            // Check for trailing empty row and remove it
-            let is_empty_trailing = if let Some(s) = style {
-                if s == StyleStr::Text || s == StyleStr::Display {
-                    if let ParseNode::Styling { body: ref sb, .. } = cell {
-                        if let Some(ParseNode::OrdGroup { body: ref ob, .. }) = sb.first() {
-                            ob.is_empty()
-                        } else {
-                            false
-                        }
-                    } else {
-                        false
+        } else if next == "\\end" || (parser.is_tolerant() && ends_array_body_tolerant(&next)) {
+            // Arrays terminate newlines with `\crcr`, which consumes a trailing `\cr` only when
+            // the last row consists of a single empty cell (matching KaTeX `array.ts`).
+            let last_cell = row.last().unwrap();
+            let is_empty_trailing = row.len() == 1
+                && match (style, last_cell) {
+                    (
+                        Some(StyleStr::Text | StyleStr::Display),
+                        ParseNode::Styling { body: sb, .. },
+                    ) => {
+                        matches!(sb.first(), Some(ParseNode::OrdGroup { body: ob, .. }) if ob.is_empty())
                     }
-                } else {
-                    false
-                }
-            } else if let ParseNode::OrdGroup { body: ref ob, .. } = cell {
-                ob.is_empty()
-            } else {
-                false
-            };
+                    (None, ParseNode::OrdGroup { body: ob, .. }) => ob.is_empty(),
+                    _ => false,
+                };
 
-            let row_tag = extract_trailing_tag_from_last_cell(&mut row, config.auto_number)?;
+            let row_tag =
+                extract_trailing_tag_from_last_cell(parser, &mut row, config.auto_number)?;
             row_tags.push(row_tag);
             body.push(row);
 
@@ -312,11 +335,13 @@ pub fn parse_array(
             });
             row_gaps.push(gap);
 
-            let row_tag = extract_trailing_tag_from_last_cell(&mut row, config.auto_number)?;
+            let row_tag =
+                extract_trailing_tag_from_last_cell(parser, &mut row, config.auto_number)?;
             row_tags.push(row_tag);
             body.push(row);
             hlines_before_row.push(get_hlines(parser)?);
             row = Vec::new();
+            appending_to_last_cell = false;
         } else {
             return Err(ParseError::msg(format!(
                 "Expected & or \\\\ or \\cr or \\end, got '{}'",
@@ -399,6 +424,98 @@ pub fn parse_array(
     })
 }
 
+fn parse_column_alignment(
+    parser: &mut Parser,
+    arg: &ParseNode,
+    allowed_aligns: &[&str],
+    allow_separators: bool,
+    env_name: &str,
+    max_cols: Option<usize>,
+) -> ParseResult<Vec<AlignSpec>> {
+    let colalign = match arg {
+        ParseNode::OrdGroup { body, .. } => body.as_slice(),
+        other if other.is_symbol_node() => std::slice::from_ref(other),
+        _ => {
+            parser.tolerate(
+                RecoveryKind::TableStructure,
+                ParseError::msg(format!("Invalid column alignment for {}", env_name)),
+                None,
+            )?;
+            &[]
+        }
+    };
+
+    let mut cols = Vec::new();
+    let mut had_align_error = false;
+    for nde in colalign {
+        let Some(ca) = nde.symbol_text() else {
+            parser.tolerate(
+                RecoveryKind::TableStructure,
+                ParseError::msg("Expected column alignment character"),
+                None,
+            )?;
+            had_align_error = true;
+            continue;
+        };
+        if allowed_aligns.contains(&ca) {
+            cols.push(AlignSpec {
+                align_type: AlignType::Align,
+                align: Some(ca.to_string()),
+                pregap: None,
+                postgap: None,
+            });
+        } else if allow_separators && matches!(ca, "|" | ":") {
+            cols.push(AlignSpec {
+                align_type: AlignType::Separator,
+                align: Some(ca.to_string()),
+                pregap: None,
+                postgap: None,
+            });
+        } else {
+            parser.tolerate(
+                RecoveryKind::TableStructure,
+                ParseError::msg(format!("Unknown column alignment: {}", ca)),
+                None,
+            )?;
+            had_align_error = true;
+        }
+    }
+
+    if let Some(max) = max_cols {
+        if cols.len() > max {
+            let msg = if max == 1 {
+                format!("{{{}}} can contain only one column", env_name)
+            } else {
+                format!("{{{}}} can contain at most {} columns", env_name, max)
+            };
+            parser.tolerate(RecoveryKind::TableStructure, ParseError::msg(msg), None)?;
+            cols.truncate(max);
+        }
+    }
+
+    if parser.is_tolerant()
+        && !cols
+            .iter()
+            .any(|c| matches!(c.align_type, AlignType::Align))
+    {
+        if !had_align_error && cols.is_empty() {
+            parser.record_diagnostic(
+                RecoveryKind::TableStructure,
+                format!("Empty column alignment in {}", env_name),
+                None,
+            );
+        }
+        cols.push(AlignSpec {
+            align_type: AlignType::Align,
+            align: Some("c".to_string()),
+            pregap: None,
+            postgap: None,
+        });
+    }
+
+    Ok(cols)
+}
+
 // ── array / darray ───────────────────────────────────────────────────────
 
 fn register_array(map: &mut HashMap<&'static str, EnvSpec>) {
@@ -407,40 +524,8 @@ fn register_array(map: &mut HashMap<&'static str, EnvSpec>) {
         args: Vec<ParseNode>,
         _opt_args: Vec<Option<ParseNode>>,
     ) -> ParseResult<ParseNode> {
-        let colalign = match &args[0] {
-            ParseNode::OrdGroup { body, .. } => body.clone(),
-            other if other.is_symbol_node() => vec![other.clone()],
-            _ => return Err(ParseError::msg("Invalid column alignment for array")),
-        };
-
-        let mut cols = Vec::new();
-        for nde in &colalign {
-            let ca = nde
-                .symbol_text()
-                .ok_or_else(|| ParseError::msg("Expected column alignment character"))?;
-            match ca {
-                "l" | "c" | "r" => cols.push(AlignSpec {
-                    align_type: AlignType::Align,
-                    align: Some(ca.to_string()),
-                    pregap: None,
-                    postgap: None,
-                }),
-                "|" => cols.push(AlignSpec {
-                    align_type: AlignType::Separator,
-                    align: Some("|".to_string()),
-                    pregap: None,
-                    postgap: None,
-                }),
-                ":" => cols.push(AlignSpec {
-                    align_type: AlignType::Separator,
-                    align: Some(":".to_string()),
-                    pregap: None,
-                    postgap: None,
-                }),
-                _ => return Err(ParseError::msg(format!("Unknown column alignment: {}", ca))),
-            }
-        }
-
+        let cols =
+            parse_column_alignment(ctx.parser, &args[0], &["l", "c", "r"], true, "array", None)?;
         let max_num_cols = cols.len();
         let config = ArrayConfig {
             cols: Some(cols),
@@ -491,17 +576,36 @@ fn register_matrix(map: &mut HashMap<&'static str, EnvSpec>) {
                 ctx.parser.gullet.pop_token();
                 ctx.parser.gullet.consume_spaces();
                 let align_tok = ctx.parser.gullet.pop_token();
-                if !"lcr".contains(align_tok.text.as_str()) {
-                    return Err(ParseError::new(
-                        "Expected l or c or r".to_string(),
-                        Some(&align_tok),
-                    ));
-                }
-                col_align = align_tok.text.clone();
-                ctx.parser.gullet.consume_spaces();
-                let close = ctx.parser.gullet.pop_token();
-                if close.text != "]" {
-                    return Err(ParseError::new("Expected ]".to_string(), Some(&close)));
+                if !matches!(align_tok.text.as_str(), "l" | "c" | "r") {
+                    ctx.parser.tolerate(
+                        RecoveryKind::TableStructure,
+                        ParseError::new("Expected l or c or r", Some(&align_tok)),
+                        None,
+                    )?;
+                    if align_tok.text == "]" {
+                        // Empty `[]` — closing `]` already consumed.
+                    } else if ends_matrix_align_opt(&align_tok.text) {
+                        ctx.parser.gullet.push_token(align_tok);
+                    } else {
+                        ctx.parser.gullet.consume_spaces();
+                        if ctx.parser.gullet.future().text == "]" {
+                            ctx.parser.gullet.pop_token();
+                        }
+                    }
+                } else {
+                    col_align = align_tok.text.clone();
+                    ctx.parser.gullet.consume_spaces();
+                    let close = ctx.parser.gullet.pop_token();
+                    if close.text != "]" {
+                        ctx.parser.tolerate(
+                            RecoveryKind::TableStructure,
+                            ParseError::new("Expected ]", Some(&close)),
+                            None,
+                        )?;
+                        if ends_matrix_align_opt(&close.text) {
+                            ctx.parser.gullet.push_token(close);
+                        }
+                    }
                 }
             }
         }
@@ -710,10 +814,29 @@ fn handle_aligned(
             if !is_aligned {
                 let cur_maths = row.len() / 2;
                 if num_maths < cur_maths {
-                    return Err(ParseError::msg(format!(
-                        "Too many math in a row: expected {}, but got {}",
-                        num_maths, cur_maths
-                    )));
+                    ctx.parser.tolerate(
+                        RecoveryKind::TableStructure,
+                        ParseError::msg(format!(
+                            "Too many math in a row: expected {}, but got {}",
+                            num_maths, cur_maths
+                        )),
+                        None,
+                    )?;
+                    let drained: Vec<ParseNode> = row.drain(explicit_cols..).collect();
+                    if let Some(last_allowed) = row.last_mut() {
+                        for extra in drained {
+                            let amp = ctx.parser.error_literal("&", None);
+                            append_to_cell(last_allowed, std::iter::once(amp));
+                            let extra_nodes = match extra {
+                                ParseNode::Styling { body, .. } => body
+                                    .into_iter()
+                                    .flat_map(ParseNode::ord_argument)
+                                    .collect::<Vec<_>>(),
+                                other => ParseNode::ord_argument(other),
+                            };
+                            append_to_cell(last_allowed, extra_nodes);
+                        }
+                    }
                 }
             } else if num_cols < row.len() {
                 num_cols = row.len();
@@ -1045,11 +1168,25 @@ fn cd_parse_row(parser: &mut Parser, row_tokens: Vec<Token>) -> ParseResult<Vec<
         }
 
         if toks[i].text == "@" {
+            let at_loc = toks[i].loc.clone();
             i += 1; // consume `@`
             if i >= n {
-                return Err(ParseError::msg("Unexpected end of CD row after @"));
+                parser.tolerate(
+                    RecoveryKind::TableStructure,
+                    ParseError::msg("Unexpected end of CD row after @"),
+                    Some(&at_loc),
+                )?;
+                let err_node = parser.error_literal("@", Some(at_loc));
+                cells.push(ParseNode::OrdGroup {
+                    mode: parser.mode,
+                    body: vec![err_node],
+                    semisimple: None,
+                    loc: None,
+                });
+                break;
             }
             let dir = toks[i].text.clone();
+            let dir_loc = toks[i].loc.clone();
             i += 1; // consume direction char
 
             let mode = parser.mode;
@@ -1105,7 +1242,19 @@ fn cd_parse_row(parser: &mut Parser, row_tokens: Vec<Token>) -> ParseResult<Vec<
                     label_below: None,
                     loc: None,
                 },
-                _ => return Err(ParseError::msg(format!("Unknown CD directive: @{}", dir))),
+                _ => {
+                    parser.tolerate(
+                        RecoveryKind::TableStructure,
+                        ParseError::msg(format!("Unknown CD directive: @{}", dir)),
+                        Some(&dir_loc),
+                    )?;
+                    ParseNode::OrdGroup {
+                        mode,
+                        body: vec![parser.error_literal(&format!("@{}", dir), Some(dir_loc))],
+                        semisimple: None,
+                        loc: None,
+                    }
+                }
             };
             cells.push(arrow);
         } else {
@@ -1173,36 +1322,24 @@ fn register_subarray(map: &mut HashMap<&'static str, EnvSpec>) {
         args: Vec<ParseNode>,
         _opt_args: Vec<Option<ParseNode>>,
     ) -> ParseResult<ParseNode> {
-        let colalign = match &args[0] {
-            ParseNode::OrdGroup { body, .. } => body.clone(),
-            other if other.is_symbol_node() => vec![other.clone()],
-            _ => return Err(ParseError::msg("Invalid column alignment for subarray")),
-        };
-
-        let mut cols = Vec::new();
-        for nde in &colalign {
-            let ca = nde
-                .symbol_text()
-                .ok_or_else(|| ParseError::msg("Expected column alignment character"))?;
-            match ca {
-                "l" | "c" => cols.push(AlignSpec {
-                    align_type: AlignType::Align,
-                    align: Some(ca.to_string()),
-                    pregap: None,
-                    postgap: None,
-                }),
-                _ => return Err(ParseError::msg(format!("Unknown column alignment: {}", ca))),
-            }
-        }
-
-        if cols.len() > 1 {
-            return Err(ParseError::msg("{subarray} can contain only one column"));
-        }
+        let cols = parse_column_alignment(
+            ctx.parser,
+            &args[0],
+            &["l", "c"],
+            false,
+            "subarray",
+            Some(1),
+        )?;
 
         let config = ArrayConfig {
             cols: Some(cols),
             hskip_before_and_after: Some(false),
             arraystretch: Some(0.5),
+            max_num_cols: if ctx.parser.is_tolerant() {
+                Some(1)
+            } else {
+                None
+            },
             ..Default::default()
         };
 
@@ -1268,10 +1405,52 @@ fn proof_command_arity(name: &str) -> Option<usize> {
 }
 
 fn parse_prooftree_arg(parser: &mut Parser, command: &str) -> ParseResult<Vec<ParseNode>> {
-    let arg = parser
-        .parse_argument_group(false, None)?
-        .ok_or_else(|| ParseError::msg(format!("Expected argument for {}", command)))?;
-    Ok(ParseNode::ord_argument(arg))
+    match parser.parse_argument_group(false, None)? {
+        Some(arg) => Ok(ParseNode::ord_argument(arg)),
+        None => {
+            parser.tolerate(
+                RecoveryKind::MissingArgument,
+                ParseError::msg(format!("Expected argument for {}", command)),
+                None,
+            )?;
+            Ok(vec![parser.placeholder_with_reserve(None, 1)])
+        }
+    }
+}
+
+fn push_placeholder_proof_branch(
+    parser: &Parser,
+    stack: &mut Vec<(ProofBranch, usize)>,
+    premises_with_depth: Vec<(ProofBranch, usize)>,
+    loc: Option<SourceLocation>,
+) -> ParseResult<()> {
+    let placeholder = vec![parser.placeholder_with_reserve(loc, 1)];
+    let premise_depth = premises_with_depth
+        .iter()
+        .map(|(_, d)| *d)
+        .max()
+        .unwrap_or(0);
+    let depth = 1 + parse_nodes_logical_depth(&placeholder).max(premise_depth);
+    parser
+        .depth_budget()
+        .ensure_additional(depth)
+        .map_err(|_| ParseError::recursion_limit_exceeded())?;
+    let premises = premises_with_depth
+        .into_iter()
+        .map(|(branch, _)| branch)
+        .collect();
+    stack.push((
+        ProofBranch {
+            conclusion: placeholder,
+            premises,
+            left_label: None,
+            right_label: None,
+            line_style: ProofLineStyle::None,
+            root_at_top: false,
+        },
+        depth,
+    ));
+    Ok(())
 }
 
 fn parse_prooftree(parser: &mut Parser) -> ParseResult<ParseNode> {
@@ -1290,7 +1469,7 @@ fn parse_prooftree(parser: &mut Parser) -> ParseResult<ParseNode> {
         let token = parser.fetch()?;
         let command = token.text.clone();
 
-        if command == "\\end" {
+        if command == "\\end" || (parser.is_tolerant() && ends_prooftree_tolerant(&command)) {
             break;
         }
         parser.consume();
@@ -1359,12 +1538,25 @@ fn parse_prooftree(parser: &mut Parser) -> ParseResult<ParseNode> {
             name if proof_command_arity(name).is_some() => {
                 let arity = proof_command_arity(name).unwrap();
                 if stack.len() < arity {
-                    return Err(ParseError::msg(format!(
-                        "{} needs {} premise(s), but only {} available",
-                        name,
-                        arity,
-                        stack.len()
-                    )));
+                    parser.tolerate(
+                        RecoveryKind::TableStructure,
+                        ParseError::msg(format!(
+                            "{} needs {} premise(s), but only {} available",
+                            name,
+                            arity,
+                            stack.len()
+                        )),
+                        Some(&token.loc),
+                    )?;
+                    let missing = arity - stack.len();
+                    for _ in 0..missing {
+                        push_placeholder_proof_branch(
+                            parser,
+                            &mut stack,
+                            Vec::new(),
+                            Some(token.loc.clone()),
+                        )?;
+                    }
                 }
                 let conclusion = parse_prooftree_arg(parser, name)?;
                 let start = stack.len() - arity;
@@ -1411,25 +1603,40 @@ fn parse_prooftree(parser: &mut Parser) -> ParseResult<ParseNode> {
                 next_root_at_top = default_root_at_top;
             }
             _ => {
-                return Err(ParseError::msg(format!(
-                    "{} valid only as a supported bussproofs command within prooftree",
-                    command
-                )));
+                parser.tolerate(
+                    RecoveryKind::MisplacedModifier,
+                    ParseError::msg(format!(
+                        "{} valid only as a supported bussproofs command within prooftree",
+                        command
+                    )),
+                    Some(&token.loc),
+                )?;
+                continue;
             }
         }
     }
 
     if stack.len() != 1 {
-        return Err(ParseError::msg(format!(
-            "prooftree ended with {} proof stack item(s), expected 1",
-            stack.len()
-        )));
+        parser.tolerate(
+            RecoveryKind::TableStructure,
+            ParseError::msg(format!(
+                "prooftree ended with {} proof stack item(s), expected 1",
+                stack.len()
+            )),
+            None,
+        )?;
+        let existing = std::mem::take(&mut stack);
+        push_placeholder_proof_branch(parser, &mut stack, existing, None)?;
     }
 
     if left_label.is_some() || right_label.is_some() {
-        return Err(ParseError::msg(
-            "prooftree has a \\LeftLabel or \\RightLabel without a following inference command",
-        ));
+        parser.tolerate(
+            RecoveryKind::MisplacedModifier,
+            ParseError::msg(
+                "prooftree has a \\LeftLabel or \\RightLabel without a following inference command",
+            ),
+            None,
+        )?;
     }
 
     Ok(ParseNode::ProofTree {

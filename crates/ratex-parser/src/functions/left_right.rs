@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use crate::error::{ParseError, ParseResult};
+use crate::error::{ParseError, ParseResult, RecoveryKind};
 use crate::functions::{define_function_full, FunctionContext, FunctionSpec};
 use crate::parse_node::ParseNode;
 
@@ -56,22 +56,37 @@ fn handle_left(
     args: Vec<ParseNode>,
     _opt_args: Vec<Option<ParseNode>>,
 ) -> ParseResult<ParseNode> {
-    let delim = get_delim_text(&args[0])?;
+    let delim = get_delim_text(ctx.parser, &args[0], RecoveryKind::UnclosedLeftDelim)?;
+
+    let break_token = if ctx.parser.is_tolerant() {
+        ctx.break_on_token_text.clone()
+    } else {
+        None
+    };
 
     ctx.parser.leftright_depth += 1;
-    let body = ctx.parser.parse_expression(false, None);
+    let body = ctx.parser.parse_expression(false, break_token.as_deref());
     ctx.parser.leftright_depth -= 1;
     let body = body?;
 
-    // Expect \right, but don't consume it yet
-    ctx.parser.expect("\\right", false)?;
-    // Parse \right as a function, which returns a leftright-right node
-    let right_node = ctx.parser.parse_function(None, None)?;
-
-    let (right, right_color) = match right_node {
-        Some(ParseNode::LeftRightRight { delim, color, .. }) => (delim, color),
-        _ => {
-            return Err(ParseError::msg("Expected \\right after \\left"));
+    // Expect \right without consuming it yet so parse_function handles \right<delim>
+    let (right, right_color) = match ctx.parser.expect("\\right", false) {
+        Ok(()) => match ctx.parser.parse_function(None, None)? {
+            Some(ParseNode::LeftRightRight { delim, color, .. }) => (delim, color),
+            _ => {
+                let loc = ctx.token.as_ref().map(|t| t.loc.clone());
+                ctx.parser.tolerate(
+                    RecoveryKind::UnclosedLeftDelim,
+                    ParseError::msg("Expected \\right after \\left"),
+                    loc.as_ref(),
+                )?;
+                (".".to_string(), None)
+            }
+        },
+        Err(e) => {
+            ctx.parser
+                .tolerate(RecoveryKind::UnclosedLeftDelim, e, None)?;
+            (".".to_string(), None)
         }
     };
 
@@ -90,7 +105,7 @@ fn handle_right(
     args: Vec<ParseNode>,
     _opt_args: Vec<Option<ParseNode>>,
 ) -> ParseResult<ParseNode> {
-    let delim = get_delim_text(&args[0])?;
+    let delim = get_delim_text(ctx.parser, &args[0], RecoveryKind::UnmatchedRightDelim)?;
 
     Ok(ParseNode::LeftRightRight {
         mode: ctx.parser.mode,
@@ -105,12 +120,16 @@ fn handle_middle(
     args: Vec<ParseNode>,
     _opt_args: Vec<Option<ParseNode>>,
 ) -> ParseResult<ParseNode> {
-    let delim = get_delim_text(&args[0])?;
+    let delim = get_delim_text(ctx.parser, &args[0], RecoveryKind::UnmatchedRightDelim)?;
 
     if ctx.parser.leftright_depth <= 0 {
-        return Err(ParseError::msg(
-            "\\middle must be within \\left and \\right",
-        ));
+        let loc = ctx.token.as_ref().map(|t| t.loc.clone());
+        ctx.parser.tolerate(
+            RecoveryKind::UnmatchedRightDelim,
+            ParseError::msg("\\middle must be within \\left and \\right"),
+            loc.as_ref(),
+        )?;
+        return Ok(ctx.parser.error_literal(&format!("\\middle{}", delim), loc));
     }
 
     Ok(ParseNode::Middle {
@@ -120,12 +139,18 @@ fn handle_middle(
     })
 }
 
-fn get_delim_text(node: &ParseNode) -> ParseResult<String> {
+fn get_delim_text(
+    parser: &mut crate::parser::Parser,
+    node: &ParseNode,
+    kind: RecoveryKind,
+) -> ParseResult<String> {
     if let Some(text) = node.symbol_text() {
         return Ok(text.to_string());
     }
-    Err(ParseError::msg(format!(
-        "Invalid delimiter type '{}'",
-        node.type_name(),
-    )))
+    parser.tolerate(
+        kind,
+        ParseError::msg(format!("Invalid delimiter type '{}'", node.type_name())),
+        None,
+    )?;
+    Ok(".".to_string())
 }
