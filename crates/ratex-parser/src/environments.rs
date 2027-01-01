@@ -287,7 +287,12 @@ pub fn parse_array(
             row_tags.push(row_tag);
             body.push(row);
 
-            if is_empty_trailing && (body.len() > 1 || !config.empty_single_row) {
+            // Only a single empty cell is a trailing empty row. A row such as
+            // `b&` also ends in an empty cell, but still contains content.
+            if is_empty_trailing
+                && body.last().is_some_and(|last| last.len() == 1)
+                && (body.len() > 1 || !config.empty_single_row)
+            {
                 body.pop();
                 row_tags.pop();
             }
